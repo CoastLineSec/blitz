@@ -1,5 +1,5 @@
-use crate::Document;
 use crate::layout::damage::HoistedPaintChildren;
+use crate::{Document, SelectorScopeId, SelectorScopeInstanceId};
 use bitflags::bitflags;
 use blitz_traits::events::{
     BlitzPointerEvent, BlitzPointerId, DomEventData, HitResult, PointerCoords,
@@ -26,6 +26,7 @@ use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
+use style::stylist::CascadeData;
 use style::values::computed::CSSPixelLength;
 use style::values::computed::Display as StyloDisplay;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -87,6 +88,22 @@ impl NodeFlags {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SelectorScopeData {
+    pub scope_id: SelectorScopeId,
+    pub instance_id: SelectorScopeInstanceId,
+    pub root: usize,
+    pub cascade_data: ServoArc<CascadeData>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectorRelationsData {
+    pub parent: Option<usize>,
+    pub previous_sibling: Option<usize>,
+    pub next_sibling: Option<usize>,
+    pub first_child: Option<usize>,
+}
+
 pub struct Node {
     // The actual tree we belong to. This is unsafe!!
     tree: *mut Slab<Node>,
@@ -115,6 +132,8 @@ pub struct Node {
     // TODO: See if guard can be hoisted to a higher level
     pub stylo_element_data: StyloData,
     pub selector_flags: Cell<ElementSelectorFlags>,
+    pub(crate) selector_scope: Option<SelectorScopeData>,
+    pub(crate) selector_relations: Option<SelectorRelationsData>,
     pub guard: SharedRwLock,
     pub element_state: ElementState,
     pub has_snapshot: bool,
@@ -181,6 +200,8 @@ impl Node {
 
             stylo_element_data: Default::default(),
             selector_flags: Cell::new(ElementSelectorFlags::empty()),
+            selector_scope: None,
+            selector_relations: None,
             guard,
             element_state: state,
 

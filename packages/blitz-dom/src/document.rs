@@ -6,7 +6,10 @@ use crate::mutator::ViewportMut;
 use crate::net::{
     Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler, StylesheetLoader,
 };
-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::node::{
+    ImageData, NodeFlags, RasterImageData, SelectorRelationsData, SelectorScopeData,
+    SpecialElementData, Status, TextBrush,
+};
 use crate::selection::TextSelection;
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
 use crate::traversal::TreeTraverser;
@@ -41,6 +44,7 @@ use std::task::Context as TaskContext;
 use style::Atom;
 use style::animation::DocumentAnimationSet;
 use style::attr::{AttrIdentifier, AttrValue};
+use style::author_styles::AuthorStyles;
 use style::data::{ElementData as StyloElementData, ElementStyles};
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
@@ -49,6 +53,7 @@ use style::queries::values::PrefersColorScheme;
 use style::selector_parser::ServoElementSnapshot;
 use style::servo::media_features::PointerCapabilities;
 use style::servo_arc::Arc as ServoArc;
+use style::stylesheets::CustomMediaMap;
 use style::values::GenericAtomIdent;
 use style::values::computed::ui::CursorKind;
 use style::values::computed::{Overflow, UserSelect};
@@ -178,9 +183,151 @@ pub enum DocumentEvent {
     ResourceLoad(ResourceLoadResponse),
 }
 
+/// A document-local identity for an immutable selector scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SelectorScopeId {
+    document_id: usize,
+    serial: usize,
+}
+
+impl SelectorScopeId {
+    /// The document which allocated this scope.
+    pub fn document_id(self) -> usize {
+        self.document_id
+    }
+
+    /// The monotonically allocated serial within the document.
+    pub fn serial(self) -> usize {
+        self.serial
+    }
+}
+
+/// Immutable author rule data associated with one selector scope definition.
+#[derive(Clone)]
+pub struct SelectorScope {
+    id: SelectorScopeId,
+    data: ServoArc<style::stylist::CascadeData>,
+}
+
+impl SelectorScope {
+    /// Return this selector scope's document-local identity.
+    pub fn id(&self) -> SelectorScopeId {
+        self.id
+    }
+}
+
+/// A document-local identity for one selector scope instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SelectorScopeInstanceId {
+    document_id: usize,
+    serial: usize,
+}
+
+impl SelectorScopeInstanceId {
+    /// The document which allocated this scope instance.
+    pub fn document_id(self) -> usize {
+        self.document_id
+    }
+
+    /// The monotonically allocated serial within the document.
+    pub fn serial(self) -> usize {
+        self.serial
+    }
+}
+
+/// One instance-local use of a shared selector scope definition.
+#[derive(Clone)]
+pub struct SelectorScopeInstance {
+    id: SelectorScopeInstanceId,
+    scope_id: SelectorScopeId,
+    data: ServoArc<style::stylist::CascadeData>,
+}
+
+impl SelectorScopeInstance {
+    /// Return this selector scope instance's document-local identity.
+    pub fn id(&self) -> SelectorScopeInstanceId {
+        self.id
+    }
+
+    /// Return the immutable scope definition used by this instance.
+    pub fn scope_id(&self) -> SelectorScopeId {
+        self.scope_id
+    }
+}
+
+/// Selector-only element relationships for a node.
+///
+/// These relationships do not affect style inheritance, layout, painting, or
+/// hit testing, all of which continue to use the document tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectorRelations {
+    pub parent: Option<usize>,
+    pub previous_sibling: Option<usize>,
+    pub next_sibling: Option<usize>,
+    pub first_child: Option<usize>,
+}
+
+/// Failure to construct or assign a selector scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectorScopeError {
+    /// The finite document-local scope serial was exhausted.
+    ScopeIdentityExhausted,
+    /// The finite document-local scope-instance serial was exhausted.
+    ScopeInstanceIdentityExhausted,
+    /// A scope allocated by another document was supplied.
+    ForeignScope,
+    /// A referenced node does not exist in this document.
+    MissingNode(usize),
+    /// A referenced node is not an element and cannot participate in selector
+    /// traversal.
+    NonElementNode(usize),
+    /// A node was assigned to a different immutable scope instance.
+    ScopeMembershipConflict(usize),
+    /// A node was assigned a different immutable selector relation.
+    SelectorRelationsConflict(usize),
+}
+
+impl std::fmt::Display for SelectorScopeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScopeIdentityExhausted => {
+                formatter.write_str("selector scope identity exhausted")
+            }
+            Self::ScopeInstanceIdentityExhausted => {
+                formatter.write_str("selector scope instance identity exhausted")
+            }
+            Self::ForeignScope => formatter.write_str("selector scope belongs to another document"),
+            Self::MissingNode(node_id) => {
+                write!(formatter, "selector node {node_id} does not exist")
+            }
+            Self::NonElementNode(node_id) => {
+                write!(formatter, "selector node {node_id} is not an element")
+            }
+            Self::ScopeMembershipConflict(node_id) => {
+                write!(
+                    formatter,
+                    "selector node {node_id} already has another scope"
+                )
+            }
+            Self::SelectorRelationsConflict(node_id) => {
+                write!(
+                    formatter,
+                    "selector node {node_id} already has other relations"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectorScopeError {}
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
+    /// Next finite selector-scope serial allocated within this document.
+    next_selector_scope_serial: usize,
+    /// Next finite selector-scope-instance serial allocated within this document.
+    next_selector_scope_instance_serial: usize,
 
     // Config
     /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
@@ -417,6 +564,8 @@ impl BaseDocument {
 
         let mut doc = Self {
             id,
+            next_selector_scope_serial: 1,
+            next_selector_scope_instance_serial: 1,
             tx,
             rx: Some(rx),
 
@@ -966,6 +1115,150 @@ impl BaseDocument {
         );
 
         DocumentStyleSheet(ServoArc::new(data))
+    }
+
+    pub fn make_author_stylesheet(&self, css: impl AsRef<str>) -> DocumentStyleSheet {
+        self.make_stylesheet(css, Origin::Author)
+    }
+
+    /// Build one immutable selector scope from already parsed author sheets.
+    ///
+    /// The returned scope can be shared by every matching scope instance in
+    /// this document without reparsing the supplied stylesheets.
+    pub fn create_selector_scope(
+        &mut self,
+        stylesheets: impl IntoIterator<Item = DocumentStyleSheet>,
+    ) -> Result<SelectorScope, SelectorScopeError> {
+        let serial = self.next_selector_scope_serial;
+        self.next_selector_scope_serial = serial
+            .checked_add(1)
+            .ok_or(SelectorScopeError::ScopeIdentityExhausted)?;
+        let guard = self.guard.read();
+        let mut styles = AuthorStyles::<DocumentStyleSheet>::new();
+        let custom_media = CustomMediaMap::default();
+        for stylesheet in stylesheets {
+            styles.stylesheets.append_stylesheet(
+                Some(self.stylist.device()),
+                &custom_media,
+                stylesheet,
+                &guard,
+            );
+        }
+        styles.flush(&mut self.stylist, &guard);
+        Ok(SelectorScope {
+            id: SelectorScopeId {
+                document_id: self.id,
+                serial,
+            },
+            data: styles.data,
+        })
+    }
+
+    /// Create one instance-local use of a shared selector scope definition.
+    pub fn create_selector_scope_instance(
+        &mut self,
+        scope: &SelectorScope,
+    ) -> Result<SelectorScopeInstance, SelectorScopeError> {
+        if scope.id.document_id != self.id {
+            return Err(SelectorScopeError::ForeignScope);
+        }
+        let serial = self.next_selector_scope_instance_serial;
+        self.next_selector_scope_instance_serial = serial
+            .checked_add(1)
+            .ok_or(SelectorScopeError::ScopeInstanceIdentityExhausted)?;
+        Ok(SelectorScopeInstance {
+            id: SelectorScopeInstanceId {
+                document_id: self.id,
+                serial,
+            },
+            scope_id: scope.id,
+            data: scope.data.clone(),
+        })
+    }
+
+    /// Assign immutable selector-scope membership to an element.
+    ///
+    /// Callers should configure selector scopes before the first style
+    /// resolution. This changes selector rule eligibility only.
+    pub fn set_node_selector_scope(
+        &mut self,
+        node_id: usize,
+        scope_root: usize,
+        instance: &SelectorScopeInstance,
+    ) -> Result<(), SelectorScopeError> {
+        if instance.id.document_id != self.id {
+            return Err(SelectorScopeError::ForeignScope);
+        }
+        self.validate_selector_element(node_id)?;
+        self.validate_selector_element(scope_root)?;
+        let membership = SelectorScopeData {
+            scope_id: instance.scope_id,
+            instance_id: instance.id,
+            root: scope_root,
+            cascade_data: instance.data.clone(),
+        };
+        for target_id in [scope_root, node_id] {
+            match self.nodes[target_id].selector_scope.as_ref() {
+                Some(existing)
+                    if existing.scope_id == membership.scope_id
+                        && existing.instance_id == membership.instance_id
+                        && existing.root == membership.root => {}
+                Some(_) => return Err(SelectorScopeError::ScopeMembershipConflict(target_id)),
+                None => {}
+            }
+        }
+        for target_id in [scope_root, node_id] {
+            if self.nodes[target_id].selector_scope.is_none() {
+                self.nodes[target_id].selector_scope = Some(membership.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Assign selector-only element relationships to a node.
+    ///
+    /// Callers should configure the complete finite relation before the first
+    /// style resolution. Rendered parentage remains unchanged.
+    pub fn set_node_selector_relations(
+        &mut self,
+        node_id: usize,
+        relations: SelectorRelations,
+    ) -> Result<(), SelectorScopeError> {
+        self.validate_selector_element(node_id)?;
+        for related in [
+            relations.parent,
+            relations.previous_sibling,
+            relations.next_sibling,
+            relations.first_child,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.validate_selector_element(related)?;
+        }
+        let relations = SelectorRelationsData {
+            parent: relations.parent,
+            previous_sibling: relations.previous_sibling,
+            next_sibling: relations.next_sibling,
+            first_child: relations.first_child,
+        };
+        match self.nodes[node_id].selector_relations {
+            Some(existing) if existing == relations => {}
+            Some(_) => return Err(SelectorScopeError::SelectorRelationsConflict(node_id)),
+            None => self.nodes[node_id].selector_relations = Some(relations),
+        }
+        Ok(())
+    }
+
+    fn validate_selector_element(&self, node_id: usize) -> Result<(), SelectorScopeError> {
+        let node = self
+            .nodes
+            .get(node_id)
+            .ok_or(SelectorScopeError::MissingNode(node_id))?;
+        if !node.is_element() {
+            return Err(SelectorScopeError::NonElementNode(node_id));
+        }
+        Ok(())
     }
 
     pub fn upsert_stylesheet_for_node(&mut self, node_id: usize) {
