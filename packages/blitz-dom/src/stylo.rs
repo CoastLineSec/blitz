@@ -587,7 +587,9 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_root(&self) -> bool {
-        selectors::Element::parent_element(self).is_none()
+        // Selector ownership can hide an element's parent without making it
+        // the document root. Stylo uses this for both :root and inheritance.
+        TNode::parent_node(self).is_some_and(|parent| parent.as_document().is_some())
     }
 
     fn has_custom_state(
