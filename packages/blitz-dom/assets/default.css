@@ -126,6 +126,16 @@ select {
     line-height: initial;
 }
 
+/* Preserve a useful intrinsic target for explicitly opted-in ranges. */
+input[type="range"][data-htm-element="range-control"] {
+    width: 128px;
+    height: 20px;
+    border: 0;
+    padding: 0;
+    background-color: transparent;
+    color: #3678de;
+}
+
 input:focus,
 textarea:focus {
     outline: 2px solid #4D90FE;
