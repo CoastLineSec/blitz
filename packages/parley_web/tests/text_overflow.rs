@@ -176,3 +176,15 @@ fn shapes_ellipsis_and_custom_markers() {
     assert!(ellipsis.full_width() > 0.0);
     assert!(custom.full_width() > ellipsis.full_width());
 }
+
+#[test]
+fn marker_follows_fractional_line_end_before_raster_rounding() {
+    let mut fonts = FontContext::new();
+    let layout = layout(&mut fonts, "fractional width", None, 500.0);
+    let advance = layout.full_width();
+    assert!(overflowing_lines(&layout, advance).is_empty());
+    let overflow = overflow(&mut fonts, &layout, advance - 0.25);
+    let line = overflow.line(0).unwrap();
+    assert!(overflow.resolve(&layout, line, 0.0).is_some());
+    assert!(overflow.resolve(&layout, line, 0.25).is_none());
+}

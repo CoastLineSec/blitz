@@ -5,8 +5,11 @@ use parley::{Brush, Cluster, FontContext, Layout, LayoutContext, Line, Run, Text
 
 const EPSILON: f32 = 0.01;
 
-/// How far content may extend past the line box before it counts as overflowing, in layout units.
-pub const OVERFLOW_SLACK: f32 = 0.5;
+// Compare advances in layout units, before raster rounding. Account only for
+// roundoff from summing advances and resolving the inline box (as in line breaking).
+fn extends_past(end: f32, limit: f32) -> bool {
+    end - limit > end.abs().max(limit.abs()) * (8.0 * f32::EPSILON)
+}
 
 /// Shapes an overflow marker (`"…"` or a custom string) as a single-line layout.
 ///
@@ -124,10 +127,10 @@ pub fn overflowing_lines<B: Brush>(layout: &Layout<B>, max_width: f32) -> Vec<Tr
         let left = line_left(&line);
         let (end, overflows) = if is_rtl {
             let end = left + metrics.hanging_advance;
-            (end, end < min - OVERFLOW_SLACK)
+            (end, extends_past(min, end))
         } else {
             let end = left + metrics.advance - metrics.hanging_advance;
-            (end, end > max + OVERFLOW_SLACK)
+            (end, extends_past(end, max))
         };
         if overflows && line.items().next().is_some() {
             lines.push(TruncatedLine {
@@ -166,9 +169,9 @@ impl<B: Brush> TextOverflowLayout<B> {
         }
         if end <= start
             || if overflow.is_rtl {
-                truncated.end >= start - OVERFLOW_SLACK
+                !extends_past(start, truncated.end)
             } else {
-                truncated.end <= end + OVERFLOW_SLACK
+                !extends_past(truncated.end, end)
             }
         {
             return None;
