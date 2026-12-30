@@ -352,3 +352,65 @@ fn non_inherited_restyle_retains_anonymous_style_allocation() {
     let current = doc.get_node(before[0]).unwrap().primary_styles().unwrap();
     assert!(std::ptr::eq(&**current, &*old_style));
 }
+
+#[test]
+fn wrap_and_overflow_follow_owner_on_restyle() {
+    for change in ["white-space: normal", "text-overflow: clip"] {
+        for incremental in [false, true] {
+            let mut doc = make_doc(
+                &format!(
+                    "#owner {{ width: 80px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }}
+                     #owner:hover {{ {change} }}"
+                ),
+                r#"<div id="owner">one two three four five six<div>next</div></div>"#,
+                incremental,
+            );
+            let has_marker = |doc: &HtmlDocument| {
+                let child = anonymous_children(doc, id(doc, "#owner"))[0];
+                doc.get_node(child)
+                    .unwrap()
+                    .element_data()
+                    .unwrap()
+                    .inline_layout_data
+                    .as_ref()
+                    .unwrap()
+                    .text_overflow
+                    .is_some()
+            };
+            assert!(has_marker(&doc));
+            hover(&mut doc, "#owner");
+            doc.resolve_at_time_origin();
+            assert!(!has_marker(&doc), "{change}, incremental={incremental}");
+        }
+    }
+}
+
+#[test]
+fn hidden_inline_keeps_its_advance_but_never_paints_under_a_marker() {
+    use anyrender::render_to_buffer;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_paint::paint_scene;
+
+    let render = |hidden: bool| {
+        let visibility = if hidden { "hidden" } else { "visible" };
+        let mut doc = make_doc(
+            &format!(
+                "#owner {{ width:120px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }}
+                 span {{ visibility:{visibility}; color:red; text-shadow:2px 1px red; text-decoration:underline }}"
+            ),
+            r#"<div id="owner">A<span>XX</span>Very long line for testing</div>"#,
+            true,
+        );
+        render_to_buffer::<VelloCpuImageRenderer, _>(
+            |scene| paint_scene(scene, &mut doc, 1.0, 400, 100, 0, 0),
+            400,
+            100,
+        )
+    };
+    for hidden in [false, true] {
+        let pixels = render(hidden);
+        let rgba = pixels.as_chunks::<4>().0;
+        assert!(rgba.contains(&[0, 0, 0, 255]));
+        assert_eq!(rgba.iter().any(|px| px[0] > px[1]), !hidden);
+    }
+}

@@ -194,6 +194,16 @@ pub(crate) fn stroke_text<'a>(
                 stack.push(entry);
             }
 
+            // Hidden inline text participates in shaping and the cut, but not
+            // in ink, decorations or shadows. Keep the later passes in lockstep.
+            if stack.last().is_some_and(|entry| !entry.visible) {
+                run_records.push(RunRecord {
+                    fill_color: Color::TRANSPARENT,
+                    shadows: None,
+                });
+                continue;
+            }
+
             // The glyph colour and `text-shadow` come from the run's own node (the stack
             // top): both inherit, so the innermost inline element already carries the
             // right values. Shadows are not part of a `background-clip: text` mask, so

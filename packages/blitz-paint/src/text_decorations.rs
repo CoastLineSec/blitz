@@ -112,6 +112,7 @@ impl ResolvedDecoration {
 /// consecutive runs doesn't re-resolve them.
 pub(crate) struct DecorationStackEntry {
     pub(crate) node_id: NodeId,
+    pub(crate) visible: bool,
     /// This node's (inherited) text fill colour, used for the glyphs of runs whose
     /// innermost node is this one.
     pub(crate) fill_color: Color,
@@ -148,6 +149,7 @@ pub(crate) fn resolve_decoration_entry(
     let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
         return DecorationStackEntry {
             node_id,
+            visible: true,
             fill_color: Color::BLACK,
             decoration: None,
             text_shadows: None,
@@ -226,6 +228,8 @@ pub(crate) fn resolve_decoration_entry(
 
     DecorationStackEntry {
         node_id,
+        visible: styles.get_inherited_box().visibility
+            == style::properties::generated::longhands::visibility::computed_value::T::Visible,
         fill_color,
         decoration,
         text_shadows,

@@ -205,16 +205,22 @@ impl BaseDocument {
         }
 
         // Cascade once from the owner, sharing the result across its anonymous boxes.
-        let style = {
+        let (style, marker_requested) = {
             let Some(parent_style) = self.nodes[node_id].primary_styles() else {
                 return RestyleDamage::empty();
             };
             let read_guard = self.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            self.stylist.style_for_anonymous::<BlitzNode>(
+            let style = self.stylist.style_for_anonymous::<BlitzNode>(
                 &guards,
                 &PseudoElement::ServoAnonymousBox,
                 &parent_style,
+            );
+            use style::values::specified::text::TextOverflowSide::Clip;
+            let sides = &parent_style.get_text().text_overflow;
+            (
+                style,
+                !matches!((&sides.first, &sides.second), (Clip, Clip)),
             )
         };
 
@@ -244,6 +250,17 @@ impl BaseDocument {
                 }
                 (data.damage | diff.damage, changed)
             };
+
+            // Overflow and text-overflow come from the block owner, not the
+            // anonymous style. Its lines can need a new cut even when the
+            // inherited style is unchanged (including switching back to clip).
+            if let Some(layout) = self.nodes[anonymous_id]
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+                && (marker_requested || layout.text_overflow.is_some())
+            {
+                damage.insert(ONLY_RELAYOUT);
+            }
 
             // Refresh nested owned boxes unless reconstruction will replace them.
             if changed && !damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC) {
@@ -424,6 +441,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         let new_text = new.get_inherited_text();
         !std::ptr::eq(old_text, new_text)
             && (old_text.white_space_collapse != new_text.white_space_collapse
+                || old_text.text_wrap_mode != new_text.text_wrap_mode
                 || old_text.text_transform != new_text.text_transform
                 || old_text.word_break != new_text.word_break
                 || old_text.line_break != new_text.line_break
