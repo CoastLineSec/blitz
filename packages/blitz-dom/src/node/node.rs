@@ -1494,18 +1494,19 @@ impl Node {
 
         if !style.get_effects().filter.0.is_empty() {
             use style::computed_values::visibility::T as Visibility;
-            use style::values::computed::{Contain, Overflow};
+            use style::values::computed::Contain;
             // Compatibility for integrations which previously hoisted visibly
             // positioned descendants past a hidden filter-only ancestor. The
             // painter still skips hidden boxes before visiting their paint lists.
-            // Do not let this exception bypass a clip or another stacking effect.
+            // Preserve a nested, explicitly visible filter's raised children too:
+            // otherwise they disappear into its hidden ancestor's skipped list.
+            // Intervening overflow is reapplied by HoistedPaintChild::legacy_clips.
             // Remove when hidden ancestors support visible children inside their
             // filter group and consumers have migrated to that paint contract.
             let box_style = style.get_box();
             let skip_hidden_filter = cfg!(feature = "legacy-hidden-filter-hoisting")
-                && style.clone_visibility() == Visibility::Hidden
-                && box_style.overflow_x == Overflow::Visible
-                && box_style.overflow_y == Overflow::Visible
+                && (style.clone_visibility() == Visibility::Hidden
+                    || self.has_hidden_filter_parent())
                 && !box_style.slow_clone_contain().contains(Contain::PAINT);
             if !skip_hidden_filter {
                 return true;
@@ -1522,6 +1523,20 @@ impl Node {
             .0
             .iter()
             .any(|image| !matches!(image, GenericImage::None))
+    }
+
+    pub(crate) fn is_hidden_filter(&self) -> bool {
+        use style::computed_values::visibility::T as Visibility;
+        self.primary_styles().is_some_and(|s| {
+            s.clone_visibility() == Visibility::Hidden && !s.get_effects().filter.0.is_empty()
+        })
+    }
+
+    fn has_hidden_filter_parent(&self) -> bool {
+        self.layout_parent
+            .get()
+            .and_then(|id| self.tree().get(id))
+            .is_some_and(Node::is_hidden_filter)
     }
 
     /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
@@ -1679,6 +1694,13 @@ impl Node {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
+                    if hoisted_child.legacy_clips(self.tree(), self.id).any(
+                        |(node, origin, empty)| {
+                            empty || node.overflow_clips_point(x - origin.x, y - origin.y)
+                        },
+                    ) {
+                        continue;
+                    }
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
@@ -1725,6 +1747,13 @@ impl Node {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
+                    if hoisted_child.legacy_clips(self.tree(), self.id).any(
+                        |(node, origin, empty)| {
+                            empty || node.overflow_clips_point(x - origin.x, y - origin.y)
+                        },
+                    ) {
+                        continue;
+                    }
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
@@ -1736,14 +1765,10 @@ impl Node {
         }
 
         // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = self.primary_styles().is_some_and(|style| {
-            let x = x - self.scroll_offset().x as f32;
-            let y = y - self.scroll_offset().y as f32;
-            (style.clone_overflow_x() != Overflow::Visible
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
-        });
+        let clips_point = self.overflow_clips_point(
+            x - self.scroll_offset().x as f32,
+            y - self.scroll_offset().y as f32,
+        );
 
         // Inline children
         if self.flags.is_inline_root() {
@@ -1870,6 +1895,17 @@ impl Node {
         self.primary_styles().is_some_and(|styles| {
             let display = styles.clone_display();
             display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
+        })
+    }
+
+    fn overflow_clips_point(&self, x: f32, y: f32) -> bool {
+        let layout = self.final_layout();
+        let size = layout.size;
+        self.primary_styles().is_some_and(|style| {
+            (style.clone_overflow_x() != Overflow::Visible
+                && (x < layout.border.left || x > size.width - layout.border.right))
+                || (style.clone_overflow_y() != Overflow::Visible
+                    && (y < layout.border.top || y > size.height - layout.border.bottom))
         })
     }
 

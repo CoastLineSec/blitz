@@ -10,6 +10,9 @@ edition.workspace = true
 autotests = false
 rust-version.workspace = true
 
+[features]
+legacy-hidden-filter-hoisting = ["blitz-dom/legacy-hidden-filter-hoisting"]
+
 [dev-dependencies]
 # Blitz dependencies
 blitz-test-harness = { workspace = true }

@@ -141,3 +141,77 @@ fn opt_in_preserves_semantic_no_paint_ancestry() {
         assert_eq!(filter_count(&record(&mut doc, true)), 0, "{hidden}");
     }
 }
+
+#[cfg(feature = "legacy-hidden-filter-hoisting")]
+#[test]
+fn raised_visible_children_cross_hidden_filters_but_not_overflow_clips() {
+    use anyrender::render_to_buffer;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_html::HtmlDocument;
+
+    // Each wrapper is the sole clip in turn. The red box spans x=8..28.
+    for wrapper in ["outer", "hidden", "inner"] {
+        for width in [5, 18, 60] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{ margin:0 }}
+                div {{ position:relative; width:60px; height:40px }}
+                #hidden {{ visibility:hidden; filter:brightness(.5); background:blue }}
+                #inner {{ visibility:visible; filter:grayscale(.4) }}
+                #{wrapper} {{ overflow:clip; width:{width}px }}
+                #raised, #sibling {{ position:absolute; z-index:1; top:8px; left:8px;
+                  width:20px; height:20px; background:red; visibility:visible }}
+                #sibling {{ visibility:hidden; left:32px }}
+                </style><div id="outer"><div id="hidden"><div id="inner">
+                <div id="raised"></div><div id="sibling"></div>
+                </div></div></div>"#
+            );
+            let mut doc = HtmlDocument::from_html(
+                &html,
+                DocumentConfig {
+                    viewport: Some(Viewport::new(80, 40, 1.0, ColorScheme::Light)),
+                    ..Default::default()
+                },
+            );
+            doc.resolve_at_time_origin();
+            let subject = doc.query_selector("#raised").unwrap().unwrap();
+            let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
+                |scene| paint_scene(scene, &mut doc, 1., 80, 40, 0, 0),
+                80,
+                40,
+            );
+            for x in [4, 14, 22, 40] {
+                let expected = (8..28).contains(&x) && x < width;
+                assert_eq!(
+                    pixels[(14 * 80 + x) * 4 + 3] != 0,
+                    expected,
+                    "{wrapper} {width} {x}"
+                );
+                assert_eq!(
+                    doc.hit(x as f32, 14.)
+                        .is_some_and(|hit| hit.node_id == subject),
+                    expected,
+                    "{wrapper} {width} {x}"
+                );
+            }
+            if wrapper == "inner" && width == 18 {
+                let inner = doc.query_selector("#inner").unwrap().unwrap();
+                for (filter, visible) in [("opacity(0)", false), ("grayscale(.4)", true)] {
+                    doc.set_style_property(inner, "filter", filter);
+                    doc.resolve_at_time_origin();
+                    let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
+                        |scene| paint_scene(scene, &mut doc, 1., 80, 40, 0, 0),
+                        80,
+                        40,
+                    );
+                    assert_eq!(pixels[(14 * 80 + 14) * 4 + 3] != 0, visible, "{filter}");
+                    assert_eq!(
+                        doc.hit(14., 14.).is_some_and(|hit| hit.node_id == subject),
+                        visible,
+                        "{filter}"
+                    );
+                }
+            }
+        }
+    }
+}

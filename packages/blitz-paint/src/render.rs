@@ -1235,21 +1235,56 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
-        // Negative z_index hoisted nodes
+        let draw_hoisted = |scene: &mut _, hoisted_child: &blitz_dom::HoistedPaintChild| {
+            let position = hoisted_child.position(self.node.tree(), self.node.id);
+            let pos = kurbo::Vec2 {
+                x: position.x as f64 * self.scale,
+                y: position.y as f64 * self.scale,
+            };
+            let mut layers = 0;
+            for (node, offset, empty) in hoisted_child.legacy_clips(self.node.tree(), self.node.id)
+            {
+                let clip = if empty {
+                    Rect::ZERO.into()
+                } else {
+                    let styles = node.primary_styles().unwrap();
+                    let axes = self.clipped_axes(node, &styles);
+                    let frame = create_css_rect(&styles, node.final_layout(), self.scale);
+                    overflow_clip_shape(&frame, axes)
+                };
+                let origin = (offset.x as f64 * self.scale, offset.y as f64 * self.scale);
+                if !self.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    parent_style_transform.pre_translate(origin.into()),
+                    &clip,
+                    None,
+                    None,
+                ) {
+                    for _ in 0..layers {
+                        self.layer_manager.maybe_pop_layer(scene, true);
+                    }
+                    return;
+                }
+                layers += 1;
+            }
+            self.render_node(
+                scene,
+                hoisted_child.node_id,
+                parent_style_transform.pre_translate(pos),
+                clip_rect,
+            );
+            for _ in 0..layers {
+                self.layer_manager.maybe_pop_layer(scene, true);
+            }
+        };
 
+        // Negative z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
+                draw_hoisted(scene, hoisted_child);
             }
         }
 
@@ -1284,17 +1319,7 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
+                draw_hoisted(scene, hoisted_child);
             }
         }
     }

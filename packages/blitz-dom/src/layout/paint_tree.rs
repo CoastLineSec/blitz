@@ -71,16 +71,83 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
 pub struct HoistedPaintChild {
     pub node_id: NodeId,
     pub z_index: i32,
+    #[cfg(feature = "legacy-hidden-filter-hoisting")]
+    crossed_hidden_filter: bool,
     /// `(geometry generation, offset from the stacking-context root)`, see
     /// [`Self::position`]. Generation `0` is never current.
     position: Cell<(u64, Point<f32>)>,
 }
 
 impl HoistedPaintChild {
+    /// Overflow clips bypassed by legacy hidden-filter hoisting. Visit only
+    /// containing blocks (the same chain as position) in root coordinates.
+    /// An empty clip enforces a zero-opacity filter. Sample the current
+    /// value: changing filter parameters need not rebuild stacking topology.
+    pub fn legacy_clips<'a>(
+        &self,
+        tree: &'a NodeTree,
+        root: NodeId,
+    ) -> impl Iterator<Item = (&'a Node, Point<f32>, bool)> {
+        use style::computed_values::filter::single_value::T as Filter;
+        use style::values::computed::Overflow;
+        let mut next = None;
+        let mut origin = Point::ZERO;
+        if self.crossed_hidden_filter() {
+            next = tree[self.node_id].containing_block();
+            origin = self.position(tree, root);
+        }
+        std::iter::from_fn(move || {
+            while let Some(id) = next {
+                if id == root {
+                    return None;
+                }
+                let node = tree.get(id)?;
+                next = node.containing_block();
+                let scroll = *node.scroll_offset();
+                let offset = Point {
+                    x: origin.x + scroll.x as f32,
+                    y: origin.y + scroll.y as f32,
+                };
+                let location = node.final_layout().location;
+                origin.x = offset.x - location.x;
+                origin.y = offset.y - location.y;
+                let Some(style) = node.primary_styles() else {
+                    continue;
+                };
+                let empty = style
+                    .get_effects()
+                    .filter
+                    .0
+                    .iter()
+                    .any(|f| matches!(f, Filter::Opacity(amount) if amount.0 == 0.0));
+                if empty
+                    || style.clone_overflow_x() != Overflow::Visible
+                    || style.clone_overflow_y() != Overflow::Visible
+                {
+                    return Some((node, offset, empty));
+                }
+            }
+            None
+        })
+    }
+
+    fn crossed_hidden_filter(&self) -> bool {
+        #[cfg(feature = "legacy-hidden-filter-hoisting")]
+        {
+            self.crossed_hidden_filter
+        }
+        #[cfg(not(feature = "legacy-hidden-filter-hoisting"))]
+        {
+            false
+        }
+    }
+
     fn new(node_id: NodeId, z_index: i32) -> Self {
         Self {
             node_id,
             z_index,
+            #[cfg(feature = "legacy-hidden-filter-hoisting")]
+            crossed_hidden_filter: false,
             position: Cell::new((0, Point::ZERO)),
         }
     }
@@ -402,6 +469,15 @@ impl BaseDocument {
         let node = &mut self.nodes[node_id];
         if let Some(stacking_context) = stacking_context {
             node.stacking_context = None;
+            // Only the hidden node's outgoing entries cross its filter. Flag
+            // them here, after merging clean descendants' cached contributions.
+            // No ancestry walk at paint or hit time for unrelated hoists.
+            #[cfg(feature = "legacy-hidden-filter-hoisting")]
+            if !entries.is_empty() && node.is_hidden_filter() {
+                for child in &mut entries {
+                    child.crossed_hidden_filter = true;
+                }
+            }
             stacking_context.extend(entries.iter().cloned());
             *node.sc_contribution_cache.borrow_mut() = entries;
         } else {
