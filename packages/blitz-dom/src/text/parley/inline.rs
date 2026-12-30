@@ -74,6 +74,28 @@ impl TextLayout {
             .map(|b| b.text_index)
     }
 
+    /// In-flow boxes omitted from painting for a resolved text-overflow cut.
+    /// Uses the same positioned, unrounded inline geometry for paint and
+    /// consumers checking whether an atomic box is actually displayed.
+    pub fn hidden_inline_boxes(
+        &self,
+        line_index: usize,
+        cut: super::TextOverflowCut,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        self.layout
+            .get(line_index)
+            .into_iter()
+            .flat_map(|line| line.items())
+            .filter_map(move |item| match item {
+                parley::PositionedLayoutItem::InlineBox(ibox)
+                    if cut.hides(ibox.x, ibox.x + ibox.width) =>
+                {
+                    Some(NodeId::from_u64(ibox.id))
+                }
+                _ => None,
+            })
+    }
+
     /// The byte index and node id of each box in document order.
     pub fn boxes_in_document_order(&self) -> impl Iterator<Item = (usize, NodeId)> + '_ {
         self.boxes.iter().map(|b| (b.text_index, b.node_id))

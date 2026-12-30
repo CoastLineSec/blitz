@@ -28,7 +28,6 @@ use blitz_dom::node::{
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::Point as BlitzPoint;
-use parley::PositionedLayoutItem;
 use smallvec::SmallVec;
 
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
@@ -1158,16 +1157,7 @@ impl ElementCx<'_, '_> {
             return hidden;
         }
         for &(line_index, cut) in self.text_overflow_cuts() {
-            let Some(line) = text_layout.layout.get(line_index) else {
-                continue;
-            };
-            for item in line.items() {
-                if let PositionedLayoutItem::InlineBox(ibox) = item
-                    && cut.hides(ibox.x, ibox.x + ibox.width)
-                {
-                    hidden.push(NodeId::from_u64(ibox.id));
-                }
-            }
+            hidden.extend(text_layout.hidden_inline_boxes(line_index, cut));
         }
         hidden
     }
