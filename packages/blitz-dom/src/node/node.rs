@@ -1734,30 +1734,8 @@ impl Node {
         if self.flags.is_inline_root() {
             let x = x - content_box_offset.x;
             let y = y - content_box_offset.y;
-            let element_data = &self.element_data().unwrap();
-            if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                let layout = &ild.layout;
-                let scale = layout.scale();
-                let y = y - ild.block_offset;
-
-                if !clips_point
-                    && let Some((cluster, _side)) =
-                        Cluster::from_point_exact(layout, x * scale, y * scale)
-                {
-                    let node_id = cluster.style().brush.id;
-                    if let Some(text_node) = self.tree().get(node_id)
-                        && !text_node.primary_styles().is_some_and(|style| {
-                            style.clone_pointer_events() == PointerEvents::None
-                        })
-                    {
-                        return Some(HitResult {
-                            node_id,
-                            x,
-                            y,
-                            is_text: true,
-                        });
-                    }
-                }
+            if !clips_point && let Some(hit) = self.inline_cluster_hit(x, y) {
+                return Some(hit);
             }
         }
 
@@ -1772,6 +1750,41 @@ impl Node {
         }
 
         None
+    }
+
+    /// Hit only this inline layout's glyphs, in content-box coordinates.
+    /// Callers that already traversed child boxes need not hit them again.
+    pub fn hit_inline_text(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.inline_cluster_hit(x, y).map(|hit| hit.node_id)
+    }
+
+    fn inline_cluster_hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        use style::computed_values::pointer_events::T as PointerEvents;
+
+        let inline = self.element_data()?.inline_layout_data.as_ref()?;
+        let layout = &inline.layout;
+        let scale = layout.scale();
+        let y = y - inline.block_offset;
+        let line_y = y * scale;
+        let (cluster, _) = Cluster::from_point_exact(layout, x * scale, line_y)?;
+        // Parley clamps its line lookup even in exact mode. Never transfer
+        // the hit to the first or last line across blank vertical space.
+        let line = cluster.line();
+        let metrics = line.metrics();
+        if !(metrics.block_min_coord..metrics.block_max_coord).contains(&line_y) {
+            return None;
+        }
+        let node_id = cluster.style().brush.id;
+        let text_node = self.tree().get(node_id)?;
+        (!text_node
+            .primary_styles()
+            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None))
+        .then_some(HitResult {
+            node_id,
+            x,
+            y,
+            is_text: true,
+        })
     }
 
     /// Find the inline root ancestor of this node (or self if this is an inline root).
