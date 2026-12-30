@@ -533,6 +533,18 @@ impl BaseDocument {
                 font_ctx
                     .collection
                     .register_fonts(Blob::new(Arc::new(crate::BULLET_FONT) as _), None);
+                #[cfg(all(feature = "system-fonts", target_os = "linux"))]
+                {
+                    use parley::fontique::{FallbackKey, Script};
+
+                    // Parley also itemizes standalone numbers as Latin. Fontique 0.14
+                    // normalizes language-tagged Latin to the default system key but
+                    // does not cache it. Seed the identical, cacheable fallback once
+                    // instead of invoking Fontconfig on every text update. Do not
+                    // change the language used for shaping or override caller fonts.
+                    let latin = FallbackKey::new(Script::from_bytes(*b"Latn"), None);
+                    let _ = font_ctx.collection.fallback_families(latin).next();
+                }
                 font_ctx
             });
         let font_ctx = Arc::new(Mutex::new(font_ctx));
@@ -3755,6 +3767,38 @@ impl AsRef<BaseDocument> for BaseDocument {
 impl AsMut<BaseDocument> for BaseDocument {
     fn as_mut(&mut self) -> &mut BaseDocument {
         self
+    }
+}
+
+#[cfg(all(test, feature = "system-fonts", target_os = "linux"))]
+#[test]
+fn default_latin_fallback_is_cached_for_language_tagged_text() {
+    use parley::fontique::{FallbackKey, FamilyId, Language, Script};
+
+    let doc = BaseDocument::new(DocumentConfig::default());
+    let mut ctx = doc.font_ctx.lock().unwrap();
+    let script = Script::from_bytes(*b"Latn");
+    let default = FallbackKey::new(script, None);
+    let mut reference = ctx.collection.clone();
+    let mut expected: Vec<_> = reference.fallback_families(default).collect();
+
+    // Append without looking up the default first: if the cache was empty,
+    // this would replace the normal system fallback with just the marker.
+    let marker = FamilyId::new();
+    assert!(
+        ctx.collection
+            .append_fallbacks(default, [marker].into_iter())
+    );
+    expected.push(marker);
+    for language in ["en", "fr", "es"] {
+        let language = Language::parse(language).unwrap();
+        let tagged = FallbackKey::new(script, Some(&language));
+        assert_eq!(tagged.locale(), None);
+        assert!(tagged.is_default());
+        assert_eq!(
+            ctx.collection.fallback_families(tagged).collect::<Vec<_>>(),
+            expected
+        );
     }
 }
 
