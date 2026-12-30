@@ -258,7 +258,18 @@ pub(crate) struct ResizeObserverEntry {
     pub(crate) last_size: Option<BlitzResizeEvent>,
 }
 
+mod selector_scope;
+use selector_scope::ScopeStyles;
+pub use selector_scope::{
+    SelectorRelations, SelectorScope, SelectorScopeError, SelectorScopeId, SelectorScopeInstance,
+    SelectorScopeInstanceId,
+};
+
 pub struct BaseDocument {
+    /// Indexed by the scope's one-based serial. Definitions live until document retirement.
+    selector_styles: Vec<ScopeStyles>,
+    /// Next finite selector-scope-instance serial allocated within this document.
+    next_selector_scope_instance_serial: usize,
     /// ID of the document
     id: usize,
 
@@ -580,6 +591,8 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
+            selector_styles: Vec::new(),
+            next_selector_scope_instance_serial: 1,
             stylesheet_generation: 0,
             font_ctx,
             #[cfg(feature = "parallel-construct")]
@@ -2070,8 +2083,8 @@ impl BaseDocument {
         }
     }
 
-    /// Returns whether any style rule depends on any of the given [`ElementState`] bits.
-    /// If not, changing those bits cannot affect styling and snapshotting can be skipped.
+    /// Returns whether a document-origin rule depends on the given [`ElementState`] bits.
+    /// [`Self::snapshot_node_and`] additionally checks the element's own selector scope.
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
         self.stylist.iter_origins().any(|(data, _)| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
@@ -2087,7 +2100,16 @@ impl BaseDocument {
         state: ElementState,
         cb: impl FnOnce(&mut Node),
     ) {
-        if self.style_depends_on_state(state) {
+        // External scope cascades are not part of the stylist's origin list.
+        // Consult just this node's cascade, not every instance in the document.
+        let scoped = self.nodes[node_id]
+            .selector_scope
+            .as_ref()
+            .is_some_and(|scope| {
+                let data = &scope.cascade_data;
+                data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
+            });
+        if scoped || self.style_depends_on_state(state) {
             self.snapshot_node_state_only(node_id);
         }
         cb(&mut self.nodes[node_id]);
@@ -2961,6 +2983,7 @@ impl BaseDocument {
         device.set_media_data(media_data);
         let viewport_units_changed =
             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
+        self.refresh_selector_styles();
         self.restyle_for_device_change(viewport_units_changed);
 
         if viewport_size_changed && std::mem::replace(&mut self.viewport_initialized, true) {

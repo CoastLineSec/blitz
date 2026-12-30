@@ -35,6 +35,10 @@ pub const BULLET_FONT: &[u8] = include_bytes!("../assets/moz-bullet-font.otf");
 ///
 /// This is the primary entry point for this crate.
 mod document;
+pub use document::{
+    SelectorRelations, SelectorScope, SelectorScopeError, SelectorScopeId, SelectorScopeInstance,
+    SelectorScopeInstanceId,
+};
 
 /// The nodes themsleves, and their data.
 pub mod node;

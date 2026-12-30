@@ -85,6 +85,26 @@ impl NodeInfo for BlitzNode<'_> {
     }
 }
 
+fn shares_selector_scope(left: BlitzNode<'_>, right: BlitzNode<'_>) -> bool {
+    match (&left.selector_scope, &right.selector_scope) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.scope_id == right.scope_id && left.instance_id == right.instance_id
+        }
+        _ => false,
+    }
+}
+
+fn selector_relation(
+    node: BlitzNode<'_>,
+    related_id: Option<blitz_traits::node_id::NodeId>,
+) -> Option<BlitzNode<'_>> {
+    related_id
+        .and_then(|id| node.0.tree().get(id))
+        .map(BlitzNode)
+        .filter(|related| shares_selector_scope(node, *related))
+}
+
 impl<'a> TShadowRoot for BlitzNode<'a> {
     type ConcreteNode = BlitzNode<'a>;
 
@@ -93,14 +113,17 @@ impl<'a> TShadowRoot for BlitzNode<'a> {
     }
 
     fn host(&self) -> <Self::ConcreteNode as TNode>::ConcreteElement {
-        todo!("Shadow roots not implemented")
+        *self
     }
 
     fn style_data<'b>(&self) -> Option<&'b style::stylist::CascadeData>
     where
         Self: 'b,
     {
-        todo!("Shadow roots not implemented")
+        self.0
+            .selector_scope
+            .as_ref()
+            .map(|s| s.cascade_data.as_ref())
     }
 }
 
@@ -191,15 +214,19 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn parent_element(&self) -> Option<Self> {
-        TElement::traversal_parent(self)
+        let parent = match self.selector_relations {
+            Some(relations) => return selector_relation(*self, relations.parent),
+            None => TElement::traversal_parent(self),
+        };
+        parent.filter(|parent| shares_selector_scope(*self, *parent))
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.selector_scope.is_some() && selectors::Element::parent_element(self).is_none()
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        selector_relation(*self, self.selector_scope.as_ref().map(|s| s.root))
     }
 
     fn is_pseudo_element(&self) -> bool {
@@ -209,10 +236,13 @@ impl selectors::Element for BlitzNode<'_> {
     // These methods are implemented naively since we only threaded real nodes and not fake nodes
     // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
     fn prev_sibling_element(&self) -> Option<Self> {
+        if let Some(r) = self.selector_relations {
+            return selector_relation(*self, r.previous_sibling);
+        }
         let mut n = 1;
         while let Some(node) = self.0.backward(n) {
             if node.is_element() {
-                return Some(BlitzNode(node));
+                return shares_selector_scope(*self, BlitzNode(node)).then_some(BlitzNode(node));
             }
             n += 1;
         }
@@ -221,10 +251,13 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
+        if let Some(r) = self.selector_relations {
+            return selector_relation(*self, r.next_sibling);
+        }
         let mut n = 1;
         while let Some(node) = self.0.forward(n) {
             if node.is_element() {
-                return Some(BlitzNode(node));
+                return shares_selector_scope(*self, BlitzNode(node)).then_some(BlitzNode(node));
             }
             n += 1;
         }
@@ -233,7 +266,11 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn first_element_child(&self) -> Option<Self> {
-        self.0.first_element_child().map(BlitzNode)
+        if let Some(r) = self.selector_relations {
+            return selector_relation(*self, r.first_child);
+        }
+        self.dom_children()
+            .find(|c| c.is_element() && shares_selector_scope(*self, *c))
     }
 
     fn is_html_element_in_html_document(&self) -> bool {
@@ -354,7 +391,7 @@ impl selectors::Element for BlitzNode<'_> {
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
         if !parent_flags.is_empty() {
-            if let Some(parent) = self.parent_node() {
+            if let Some(parent) = selectors::Element::parent_element(self) {
                 parent.selector_flags().insert(parent_flags);
             }
         }
@@ -411,9 +448,9 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_root(&self) -> bool {
-        self.parent_node()
-            .and_then(|parent| parent.parent_node())
-            .is_none()
+        // Selector ownership can hide an element's parent without making it
+        // the document root. Stylo uses this for both :root and inheritance.
+        TNode::parent_node(self).is_some_and(|parent| parent.as_document().is_some())
     }
 
     fn has_custom_state(
@@ -650,12 +687,15 @@ impl<'a> TElement for BlitzNode<'a> {
         )
     }
 
+    fn inheritance_parent(&self) -> Option<Self> {
+        TNode::traversal_parent(self)
+    }
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         None
     }
 
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        None
+        selectors::Element::containing_shadow_host(self)
     }
 
     fn get_attr(&self, attr: &style::LocalName, ns: &style::Namespace) -> Option<String> {

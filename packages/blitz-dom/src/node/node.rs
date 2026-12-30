@@ -1,5 +1,6 @@
 use super::SpecialElementData;
 use crate::Document;
+use crate::document::{SelectorRelations, SelectorScopeId, SelectorScopeInstanceId};
 use crate::layout::damage::ALL_DAMAGE;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use bitflags::bitflags;
@@ -30,6 +31,7 @@ use style::selector_parser::RestyleDamage;
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
+use style::stylist::CascadeData;
 use style::values::computed::Display as StyloDisplay;
 use style::values::computed::Rotate;
 use style::values::generics::transform::{Scale, Translate};
@@ -89,7 +91,17 @@ impl NodeFlags {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SelectorScopeData {
+    pub scope_id: SelectorScopeId,
+    pub instance_id: SelectorScopeInstanceId,
+    pub root: NodeId,
+    pub cascade_data: ServoArc<CascadeData>,
+}
+
 pub struct Node {
+    pub(crate) selector_scope: Option<SelectorScopeData>,
+    pub(crate) selector_relations: Option<SelectorRelations>,
     // The actual tree we belong to. This is unsafe!!
     tree: *mut crate::NodeTree,
 
@@ -467,6 +479,8 @@ impl Node {
             tree,
 
             id,
+            selector_scope: None,
+            selector_relations: None,
             parent: None,
             children: ThinVec::new(),
             layout_parent: Cell::new(None),
