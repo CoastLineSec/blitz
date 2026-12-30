@@ -125,6 +125,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) height: u32,
     pub(crate) initial_x: f64,
     pub(crate) initial_y: f64,
+    pub(crate) paint_options: crate::PaintOptions,
     /// The id of the document's root element (cached to avoid re-resolving it for every element)
     pub(crate) root_element_id: Option<NodeId>,
     pub(crate) canvas_background_node_id: Option<NodeId>,
@@ -145,6 +146,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// Create a new BlitzDomPainter for the given document
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         dom: &'dom BaseDocument,
         visual_zoom: f64,
@@ -153,6 +155,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         initial_x: f64,
         initial_y: f64,
         custom_widget_scenes: &'a CustomWidgetSceneMap,
+        paint_options: crate::PaintOptions,
     ) -> Self {
         let scale = dom.viewport().scale_f64();
         let selection_ranges: HashMap<NodeId, (usize, usize)> = dom
@@ -189,6 +192,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             height,
             initial_x,
             initial_y,
+            paint_options,
             root_element_id,
             canvas_background_node_id,
             #[cfg(feature = "scrollbars")]
@@ -541,10 +545,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // Cull elements that fall entirely outside the current clip rectangle. In addition to
         // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
         // also culls elements scrolled out of view inside a clipping/scrolling container.
-        if screen_bbox.x1 < clip_rect.x0
-            || screen_bbox.x0 > clip_rect.x1
-            || screen_bbox.y1 < clip_rect.y0
-            || screen_bbox.y0 > clip_rect.y1
+        if !self.paint_options.disable_culling
+            && (screen_bbox.x1 < clip_rect.x0
+                || screen_bbox.x0 > clip_rect.x1
+                || screen_bbox.y1 < clip_rect.y0
+                || screen_bbox.y0 > clip_rect.y1)
         {
             return;
         }
@@ -570,7 +575,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let clip_area = content_box_size.width * content_box_size.height;
         let overflow_area =
             node.scrollable_overflow().width() * node.scrollable_overflow().height();
-        if should_clip && clip_area < 0.01 && overflow_area < 0.01 {
+        if !self.paint_options.disable_culling
+            && should_clip
+            && clip_area < 0.01
+            && overflow_area < 0.01
+        {
             return;
         }
 
@@ -1495,6 +1504,7 @@ impl ElementCx<'_, '_> {
                 initial_x,
                 initial_y,
                 self.custom_widget_scenes,
+                self.paint_options,
             );
             painter.paint_scene(scene);
         }

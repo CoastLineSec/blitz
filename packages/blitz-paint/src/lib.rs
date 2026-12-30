@@ -33,6 +33,18 @@ const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
 /// Pre-computed `Scene`s for each CustomWidget, keyed by `(document id, node id)`
 type CustomWidgetSceneMap = HashMap<(usize, NodeId), Scene>;
 
+/// Recording options. Ordinary painting preserves the upstream culling policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaintOptions {
+    /// Retain geometrically offscreen and externally clipped commands when a
+    /// caller must isolate complete filter inputs before final composition.
+    ///
+    /// Explicit clip, filter, opacity, and transform commands are unaffected.
+    /// Hidden/display-none/zero-opacity content keeps its no-paint semantics.
+    /// The caller must bound the resulting recording and intermediate images.
+    pub disable_culling: bool,
+}
+
 /// Paint a [`blitz_dom::BaseDocument`] by pushing drawing commands into
 /// an impl [`anyrender::PaintScene`].
 ///
@@ -53,6 +65,32 @@ pub fn paint_scene(
     height: u32,
     x_offset: u32,
     y_offset: u32,
+) {
+    paint_scene_with_options(
+        scene,
+        doc,
+        visual_zoom,
+        width,
+        height,
+        x_offset,
+        y_offset,
+        PaintOptions::default(),
+    );
+}
+
+/// Paint with an explicit geometric culling policy. The same viewport and
+/// visual zoom rules as [`paint_scene`] apply, including in subdocuments.
+/// Complete recording keeps distant filter inputs, not extra output area.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scene_with_options(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    visual_zoom: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+    options: PaintOptions,
 ) {
     if visual_zoom <= 0.0 || !visual_zoom.is_finite() {
         return;
@@ -75,6 +113,7 @@ pub fn paint_scene(
         x_offset as f64,
         y_offset as f64,
         &custom_widget_scenes,
+        options,
     );
     generator.paint_scene(scene);
 
