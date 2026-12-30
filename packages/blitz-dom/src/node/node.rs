@@ -1492,9 +1492,24 @@ impl Node {
             return true;
         }
 
-        let effects = style.get_effects();
-        if !effects.filter.0.is_empty() {
-            return true;
+        if !style.get_effects().filter.0.is_empty() {
+            use style::computed_values::visibility::T as Visibility;
+            use style::values::computed::{Contain, Overflow};
+            // Compatibility for integrations which previously hoisted visibly
+            // positioned descendants past a hidden filter-only ancestor. The
+            // painter still skips hidden boxes before visiting their paint lists.
+            // Do not let this exception bypass a clip or another stacking effect.
+            // Remove when hidden ancestors support visible children inside their
+            // filter group and consumers have migrated to that paint contract.
+            let box_style = style.get_box();
+            let skip_hidden_filter = cfg!(feature = "legacy-hidden-filter-hoisting")
+                && style.clone_visibility() == Visibility::Hidden
+                && box_style.overflow_x == Overflow::Visible
+                && box_style.overflow_y == Overflow::Visible
+                && !box_style.slow_clone_contain().contains(Contain::PAINT);
+            if !skip_hidden_filter {
+                return true;
+            }
         }
 
         if !matches!(style.get_clip_path(), ClipPath::None) {

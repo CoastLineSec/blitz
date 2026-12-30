@@ -43,6 +43,8 @@ parallel-construct = ["dep:thread_local"]
 log-phase-times = ["debug_timer/enable"]
 # Report DOM mutations to a `DevtoolsProvider` (e.g. for a remote inspector)
 devtools = []
+# Preserve the pre-filter stacking behavior of hidden, unclipped containers.
+legacy-hidden-filter-hoisting = []
 
 [dependencies]
 # Blitz dependencies
