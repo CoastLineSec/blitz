@@ -829,11 +829,25 @@ impl Node {
     }
 
     pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
+        self.focus_with_indication(shell_provider, true);
+    }
+
+    pub(crate) fn set_focus_indication(&mut self, indicate: bool) {
         if let Some(data) = self.element_data_mut() {
-            data.element_state
-                .insert(ElementState::FOCUS | ElementState::FOCUSRING);
+            data.element_state.set(ElementState::FOCUSRING, indicate);
         }
         self.mark_ancestors_dirty();
+    }
+
+    pub(crate) fn focus_with_indication(
+        &mut self,
+        shell_provider: Arc<dyn ShellProvider>,
+        indicate: bool,
+    ) {
+        if let Some(data) = self.element_data_mut() {
+            data.element_state.insert(ElementState::FOCUS);
+        }
+        self.set_focus_indication(indicate);
 
         // If focussing a text input, enable IME and set IME area
         if self

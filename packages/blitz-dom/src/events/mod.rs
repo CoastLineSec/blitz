@@ -238,7 +238,7 @@ pub(crate) fn handle_dom_event(
         }
 
         if set_focus {
-            doc.set_focus_to_at(target_node_id, event.timestamp);
+            doc.focus_from_at(target_node_id, crate::FocusSource::Pointer, event.timestamp);
         }
 
         return;
@@ -275,7 +275,7 @@ pub(crate) fn handle_dom_event(
         }
 
         if set_focus {
-            doc.set_focus_to_at(target_node_id, event.timestamp);
+            doc.focus_from_at(target_node_id, crate::FocusSource::Pointer, event.timestamp);
         }
 
         return;

@@ -242,6 +242,15 @@ impl Document for Rc<RefCell<BaseDocument>> {
     }
 }
 
+/// Origin of an explicit focus request. This is per request, not global
+/// modality: an embedder may own keyboard traversal independently of Blitz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusSource {
+    Keyboard,
+    Pointer,
+    Programmatic,
+}
+
 pub enum DocumentEvent {
     ResourceLoad(ResourceLoadResponse),
     /// A navigation originating from within an iframe's sub-document
@@ -2226,7 +2235,7 @@ impl BaseDocument {
     pub(crate) fn focus_next_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
         let focussed_node_id = self.get_focussed_node_id()?;
         let id = self.next_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
-        self.set_focus_to_at(id, timestamp);
+        self.focus_from_at(id, FocusSource::Keyboard, timestamp);
         Some(id)
     }
 
@@ -2238,7 +2247,7 @@ impl BaseDocument {
     pub(crate) fn focus_prev_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
         let focussed_node_id = self.get_focussed_node_id()?;
         let id = self.prev_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
-        self.set_focus_to_at(id, timestamp);
+        self.focus_from_at(id, FocusSource::Keyboard, timestamp);
         Some(id)
     }
 
@@ -2314,22 +2323,47 @@ impl BaseDocument {
         self.mousedown_node_id = node_id.and_then(|id| self.nearest_non_anonymous_ancestor(id));
     }
 
-    /// Focus the given node, returning whether the focus changed. Queues blur and focusout
-    /// events for the previously focussed node and focus and focusin events for the new one.
+    /// Focus with the default programmatic indication. Returns whether focus
+    /// or its indication changed. Only moving focus queues focus/blur events.
     pub fn set_focus_to(&mut self, focus_node_id: NodeId) -> bool {
-        self.set_focus_to_at(focus_node_id, self.frame_time())
+        self.set_focus_to_with_source(focus_node_id, FocusSource::Programmatic)
     }
 
-    pub(crate) fn set_focus_to_at(&mut self, focus_node_id: NodeId, timestamp: Timestamp) -> bool {
+    /// Update focus and its visible indication together, without scrolling.
+    /// Returns true if either changed, including a cue-only change.
+    pub fn set_focus_to_with_source(&mut self, id: NodeId, source: FocusSource) -> bool {
+        self.focus_from_at(id, source, self.frame_time())
+    }
+
+    pub(crate) fn focus_from_at(
+        &mut self,
+        focus_node_id: NodeId,
+        source: FocusSource,
+        timestamp: Timestamp,
+    ) -> bool {
         let Some(focus_node_id) = self.nearest_non_anonymous_ancestor(focus_node_id) else {
             return false;
         };
-        if Some(focus_node_id) == self.focus_node_id {
-            return false;
-        }
         // A node that is not in the document cannot be focused
         if !self.nodes[focus_node_id].flags.is_in_document() {
             return false;
+        }
+        let Some(element) = self.nodes[focus_node_id].element_data() else {
+            return false;
+        };
+        let indicate = source != FocusSource::Pointer || element.text_input_data().is_some();
+        if Some(focus_node_id) == self.focus_node_id {
+            if element.element_state.contains(ElementState::FOCUSRING) == indicate {
+                return false;
+            }
+            // Invalidate only the cue. Do not touch ancestor focus state,
+            // selection, input composition or the UA event queue.
+            self.snapshot_node_and(focus_node_id, ElementState::FOCUSRING, |node| {
+                node.set_focus_indication(indicate);
+            });
+            self.has_changes = true;
+            self.shell_provider.request_redraw();
+            return true;
         }
 
         #[cfg(feature = "tracing")]
@@ -2349,7 +2383,7 @@ impl BaseDocument {
         self.snapshot_node_and(
             focus_node_id,
             ElementState::FOCUS | ElementState::FOCUSRING,
-            |node| node.focus(shell_provider),
+            |node| node.focus_with_indication(shell_provider, indicate),
         );
 
         // Update :focus-within on the ancestor chains (shared prefix stays)
@@ -2433,7 +2467,7 @@ impl BaseDocument {
         };
 
         if let Some(node_id) = focus_target {
-            self.set_focus_to_at(node_id, timestamp);
+            self.focus_from_at(node_id, FocusSource::Pointer, timestamp);
         } else {
             self.clear_focus_at(timestamp);
         }

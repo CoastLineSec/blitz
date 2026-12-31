@@ -4,7 +4,7 @@
 //! previous focus styling stays on screen until an unrelated event brings a
 //! redraw along.
 
-use blitz_dom::{Document, DocumentConfig, NodeId};
+use blitz_dom::{Document, DocumentConfig, FocusSource, NodeId};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::{
     events::{BlitzKeyEvent, KeyState, UiEvent, UiEventData},
@@ -68,6 +68,72 @@ fn tab_key_event() -> BlitzKeyEvent {
         state: KeyState::Pressed,
         text: None,
     }
+}
+
+#[test]
+fn tab_selection_matches_focus_visible() {
+    let (mut doc, _) = make_doc();
+    doc.handle_ui_event(UiEvent::untimed(UiEventData::KeyDown(tab_key_event())));
+    doc.resolve_at_time_origin();
+    assert!(doc.query_selector("#first:focus").unwrap().is_some());
+    assert!(
+        doc.query_selector("#first:focus-visible")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn changing_only_the_indication_restyles_without_transferring_focus() {
+    let shell = Arc::new(RecordingShell::default());
+    let mut doc = HtmlDocument::from_html(
+        "<style>button {box-sizing:border-box} button:focus {width:64px} button:focus-visible {width:96px}
+         section:focus-within {width:180px}</style>
+         <section><button>Test</button></section>",
+        DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            shell_provider: Some(shell.clone() as _),
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+    let id = node_id(&doc, "button");
+    let parent = node_id(&doc, "section");
+    assert!(doc.set_focus_to_with_source(id, FocusSource::Pointer));
+    doc.resolve_at_time_origin();
+    assert!(!matches_visible(&doc, id));
+    while doc.pop_pending_event().is_some() {}
+    shell.take_redraws();
+    for (source, visible) in [(FocusSource::Keyboard, true), (FocusSource::Pointer, false)] {
+        assert!(doc.set_focus_to_with_source(id, source));
+        assert!(!doc.set_focus_to_with_source(id, source));
+        assert_eq!(shell.take_redraws(), 1);
+        doc.resolve_at_time_origin();
+        assert_eq!(doc.get_focussed_node_id(), Some(id));
+        assert_eq!(node_id(&doc, "button:focus"), id);
+        assert_eq!(matches_visible(&doc, id), visible);
+        assert_eq!(node_id(&doc, "section:focus-within"), parent);
+        assert_eq!(
+            doc.get_node(parent).unwrap().final_layout().size.width,
+            180.
+        );
+        assert_eq!(
+            doc.get_node(id).unwrap().final_layout().size.width,
+            if visible { 96. } else { 64. }
+        );
+        assert!(
+            !doc.has_pending_events(),
+            "a cue change is not a focus or activation event"
+        );
+    }
+    doc.set_focus_to_with_source(id, FocusSource::Keyboard);
+    doc.clear_focus();
+    assert!(!matches_visible(&doc, id));
+    assert!(doc.query_selector(":focus-within").unwrap().is_none());
+}
+
+fn matches_visible(doc: &HtmlDocument, id: NodeId) -> bool {
+    doc.query_selector("button:focus-visible").unwrap() == Some(id)
 }
 
 #[test]

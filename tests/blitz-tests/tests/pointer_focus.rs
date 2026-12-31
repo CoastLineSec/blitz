@@ -28,8 +28,22 @@ fn harness() -> Harness {
 fn clicking_a_button_focuses_it() {
     let mut harness = harness();
     harness.click("#text");
+    assert!(
+        harness
+            .doc
+            .query_selector("#text:focus-visible")
+            .unwrap()
+            .is_some()
+    );
     harness.click("#label");
     assert_eq!(harness.focused(), Some(harness.node("#button")));
+    assert!(
+        harness
+            .doc
+            .query_selector("#button:focus-visible")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -37,6 +51,10 @@ fn clicking_an_already_focused_button_keeps_focus_without_blur() {
     let mut harness = harness();
     let button = harness.node("#button");
     assert!(harness.doc.set_focus_to(button));
+    assert_eq!(
+        harness.doc.query_selector(":focus-visible").unwrap(),
+        Some(button)
+    );
     assert_eq!(harness.focused(), Some(button));
 
     let (x, y) = harness.center_of("#button");
@@ -46,7 +64,14 @@ fn clicking_an_already_focused_button_keeps_focus_without_blur() {
     ]);
 
     assert_eq!(harness.focused(), Some(button));
-    assert!(events.iter().any(|name| name == "click"));
+    assert!(
+        harness
+            .doc
+            .query_selector(":focus-visible")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(events.iter().filter(|name| *name == "click").count(), 1);
     assert!(
         !events
             .iter()
