@@ -735,7 +735,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.stroke_devtools(scene);
 
                         // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        let clip = if is_text_input {
+                        // The rounded edge of a replaced image is the content edge,
+                        // not the padding edge. Clip it once, after painting the box,
+                        // even when the fitted image doesn't overflow. Inline SVG
+                        // keeps its own overflow semantics.
+                        let rounded_image = cx.has_rounded_image();
+                        let clip = if rounded_image {
+                            &cx.frame.content_box_shape()
+                        } else if is_text_input {
                             &cx.frame.text_input_clip_shape()
                         } else {
                             &overflow_clip_shape(&cx.frame, clipped_axes)
@@ -744,7 +751,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         // Clip layer if box requires clipping. Opacity set to 1.0
                         self.layer_manager.maybe_with_layer(
                             scene,
-                            should_clip,
+                            rounded_image || should_clip,
                             BlendMode::default(),
                             1.0, // opacity
                             cx.transform,
@@ -1468,6 +1475,15 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    fn has_rounded_image(&self) -> bool {
+        self.element.is_html_img()
+            && self.frame.has_border_radius()
+            && !matches!(
+                self.element.image_data(),
+                None | Some(blitz_dom::node::ImageData::None)
+            )
+    }
+
     #[cfg(feature = "svg")]
     fn draw_svg(&self, scene: &mut impl PaintScene) {
         use style::properties::generated::longhands::object_fit::computed_value::T as ObjectFit;
@@ -1545,13 +1561,14 @@ impl ElementCx<'_, '_> {
             y + paint_size.height as f64,
         )
         .expand();
+        let clip = viewport_rect.intersect(content_box);
         self.context.layer_manager.maybe_with_layer(
             scene,
-            true,
+            !self.has_rounded_image() || clip != content_box,
             BlendMode::default(),
             1.0,
             self.transform,
-            &viewport_rect.intersect(content_box),
+            &clip,
             None,
             None,
             |scene| {
@@ -1577,7 +1594,7 @@ impl ElementCx<'_, '_> {
             || y_offset + paint_size.height > container_size.height;
         self.context.layer_manager.maybe_with_layer(
             scene,
-            overflows,
+            overflows && !self.has_rounded_image(),
             BlendMode::default(),
             1.0,
             self.transform,
