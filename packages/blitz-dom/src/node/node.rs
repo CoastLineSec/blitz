@@ -1287,6 +1287,18 @@ impl Node {
         if let Some(el) = self.data.downcast_element() {
             if crate::layout::replaced::is_replaced_element(&el.name.local) {
                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;
+                // A decoder's default object size is not a natural ratio.
+                // Re-evaluate on layout, including after an image response.
+                let has_ratio = match el.image_data() {
+                    Some(super::ImageData::Raster(image)) => image.width != 0 && image.height != 0,
+                    #[cfg(feature = "svg")]
+                    Some(super::ImageData::Svg(svg)) => {
+                        svg.viewbox_aspect_ratio().is_some()
+                            || (svg.intrinsic_width().is_some() && svg.intrinsic_height().is_some())
+                    }
+                    _ => false,
+                };
+                flags.set(stylo_taffy::StyleFlags::HAS_NATURAL_IMAGE_RATIO, has_ratio);
             }
             if el.name.local == local_name!("button") {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON;

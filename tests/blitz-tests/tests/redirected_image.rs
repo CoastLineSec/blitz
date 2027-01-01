@@ -59,6 +59,51 @@ fn raster_dimensions(doc: &HtmlDocument, node_id: blitz_dom::NodeId) -> Option<(
 }
 
 #[test]
+fn one_image_response_replaces_only_auto_fallbacks_in_parent_and_leaf_layout() {
+    let net = Arc::new(ManualNetProvider::default());
+    let mut doc = HtmlDocument::from_html(
+        r#"<style>
+            img, #box { display:block; width:160px; aspect-ratio:auto 1/1 }
+            #forced { aspect-ratio:1/1 }
+            #natural { aspect-ratio:auto }
+            #intrinsic { width:auto; height:48px }
+        </style>
+        <div id="box"></div>
+        <img id="auto" src="https://example.test/art">
+        <img id="forced" src="https://example.test/art">
+        <img id="natural" src="https://example.test/art">
+        <div style="display:flex;align-items:start"><img id="flex" src="https://example.test/art"></div>
+        <div style="display:grid;align-items:start"><img id="grid" src="https://example.test/art"></div>
+        <div id="track" style="display:grid;width:max-content"><img id="intrinsic" src="https://example.test/art"></div>"#,
+        DocumentConfig {
+            net_provider: Some(net.clone()),
+            ..Default::default()
+        },
+    );
+    let size = |doc: &HtmlDocument, id| {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        let size = node.final_layout().size;
+        (size.width, size.height)
+    };
+    doc.resolve_at_time_origin();
+    assert_eq!(size(&doc, "auto"), (160.0, 160.0));
+    assert_eq!(size(&doc, "track"), (48.0, 48.0));
+
+    let (_, handler) = net.requests.lock().unwrap().pop().unwrap();
+    handler.bytes(
+        "https://cdn.example.test/art.svg".to_string(),
+        Bytes::from_static(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"/>"#),
+    );
+    doc.resolve_at_time_origin();
+    for id in ["natural", "auto", "flex", "grid"] {
+        assert_eq!(size(&doc, id), (160.0, 80.0), "{id}");
+    }
+    assert_eq!(size(&doc, "track"), (96.0, 48.0));
+    assert_eq!(size(&doc, "forced"), (160.0, 160.0));
+    assert_eq!(size(&doc, "box"), (160.0, 160.0));
+}
+
+#[test]
 fn redirected_img_applies_to_waiting_nodes_and_caches_by_request_url() {
     let net = Arc::new(ManualNetProvider::default());
     let mut doc = HtmlDocument::from_html(

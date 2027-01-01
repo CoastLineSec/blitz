@@ -34,6 +34,8 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
+        /// A loaded replaced image has a natural aspect ratio.
+        const HAS_NATURAL_IMAGE_RATIO = 1 << 5;
     }
 }
 
@@ -276,7 +278,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
-        let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
+        // CSS Sizing 4: with `auto && <ratio>` the number is a fallback.
+        // Expose the same style as plain auto to both parent algorithms and
+        // leaf measurement, which already applies the natural content ratio.
+        let value = self.style.get_position().aspect_ratio;
+        if value.auto && self.flags.contains(StyleFlags::HAS_NATURAL_IMAGE_RATIO) {
+            return None;
+        }
+        let ratio = convert::aspect_ratio(value);
         self.layout_wm().logical_aspect_ratio(ratio)
     }
 
