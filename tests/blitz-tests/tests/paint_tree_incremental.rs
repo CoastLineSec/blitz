@@ -569,6 +569,43 @@ fn oof_box_is_owned_by_containing_block() {
 }
 
 #[test]
+fn lifted_auto_parent_paints_before_its_viewport_fixed_child() {
+    use anyrender::render_to_buffer;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_paint::paint_scene;
+    let html = r#"<!doctype html><style>
+        body { margin:0 }
+        #card { position:relative; width:300px; height:200px; background:white }
+        #wrapper { position:absolute; left:40px; top:24px; overflow:hidden; width:88px; height:72px }
+        #target { position:fixed; left:8px; top:8px; width:40px; height:24px; background:red }
+        </style><div id="card"><div id="wrapper"><div id="target"></div></div></div>"#;
+    for incremental in [true, false] {
+        let mut doc = make_doc(html, incremental);
+        let wrapper = id(&doc, "#wrapper");
+        let target = id(&doc, "#target");
+        for (transform, x, y) in [("none", 8, 8), ("translate(0)", 48, 32), ("none", 8, 8)] {
+            doc.set_style_property(wrapper, "transform", transform);
+            doc.resolve_at_time_origin();
+            let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
+                |scene| paint_scene(scene, &mut doc, 1., 400, 400, 0, 0),
+                400,
+                400,
+            );
+            let red =
+                |i: usize| (x..x + 40).contains(&(i % 400)) && (y..y + 24).contains(&(i / 400));
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .enumerate()
+                    .all(|(i, p)| (p == [255, 0, 0, 255]) == red(i)),
+                "{transform}"
+            );
+            assert_eq!(hit(&doc, x as f32 + 10., y as f32 + 10.), target);
+        }
+    }
+}
+
+#[test]
 fn fixed_offsets_escape_overflow_without_escaping_group_or_stack() {
     use anyrender::render_to_buffer;
     use anyrender_vello_cpu::VelloCpuImageRenderer;

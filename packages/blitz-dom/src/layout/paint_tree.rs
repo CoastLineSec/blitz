@@ -376,12 +376,9 @@ impl BaseDocument {
                 let child = &self.nodes[child_id];
                 let is_sc_root = child.is_stacking_context_root(is_flex_or_grid);
                 let first_entry = entries.len();
-                self.build_paint_tree_impl(
-                    child_id,
-                    if is_sc_root { None } else { Some(&mut entries) },
-                );
 
-                let child = &self.nodes[child_id];
+                // Contribute in pre-order: a lifted z-auto ancestor must
+                // paint before any same-level descendants lifted past it.
                 let z_index = child.z_index();
                 let paint_order = node_to_paint_order(child, is_flex_or_grid);
                 if is_sc_root && z_index != 0 {
@@ -396,6 +393,10 @@ impl BaseDocument {
                 } else {
                     self.scratch.keyed_children.push((paint_order, child_id));
                 }
+                self.build_paint_tree_impl(
+                    child_id,
+                    if is_sc_root { None } else { Some(&mut entries) },
+                );
 
                 // An auto-level out-of-flow box normally paints at its
                 // containing block. Stop earlier at any intervening stacking
