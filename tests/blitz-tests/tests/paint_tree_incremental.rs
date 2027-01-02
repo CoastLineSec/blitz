@@ -568,6 +568,53 @@ fn oof_box_is_owned_by_containing_block() {
     }
 }
 
+#[test]
+fn fixed_offsets_escape_overflow_without_escaping_group_or_stack() {
+    use anyrender::render_to_buffer;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_paint::paint_scene;
+    let html = r#"<!doctype html><style>
+        body { margin:0 }
+        #scroll { position:relative; overflow:hidden; width:40px; height:40px; margin:80px }
+        #group { position:relative; opacity:.5; overflow:clip; width:30px; height:30px }
+        #fixed, #cover, #normal { position:fixed; left:8px; top:8px; width:40px; height:20px; background:red }
+        #normal { position:absolute; left:50px; top:0 }
+        #cover { left:30px; background:blue; z-index:2 }
+        </style><div id="scroll"><div id="group"><div id="fixed"></div><div id="normal"></div></div></div>
+        <div id="cover"></div>"#;
+    for incremental in [true, false] {
+        let mut doc = make_doc(html, incremental);
+        let fixed = id(&doc, "#fixed");
+        let group = id(&doc, "#group");
+        for (z, group_z) in [
+            ("auto", "auto"),
+            ("9", "auto"),
+            ("9", "1"),
+            ("auto", "auto"),
+        ] {
+            doc.set_style_property(group, "z-index", group_z);
+            doc.set_style_property(fixed, "z-index", z);
+            doc.resolve_at_time_origin();
+            assert!(doc.get_node(fixed).unwrap().escapes_overflow_of(group));
+            assert!(doc.get_node(group).unwrap().has_escaped_paint());
+            assert_eq!(hit(&doc, 16., 16.), fixed);
+            assert_eq!(hit(&doc, 36., 16.), id(&doc, "#cover"));
+            let normal = id(&doc, "#normal");
+            assert!(doc.hit(140., 90.).is_none_or(|hit| hit.node_id != normal));
+            let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
+                |scene| paint_scene(scene, &mut doc, 1., 400, 400, 0, 0),
+                400,
+                400,
+            );
+            let pixel = |x, y| &pixels[(y * 400 + x) * 4..][..4];
+            // Vello CPU returns premultiplied bytes.
+            assert_eq!(pixel(16usize, 16usize), [128, 0, 0, 128]);
+            assert_eq!(pixel(36, 16), [0, 0, 255, 255]);
+            assert_eq!(pixel(140, 90), [0; 4], "ordinary descendant stays clipped");
+        }
+    }
+}
+
 const OOF_Z_INDEX: &str = r#"<html><head><style>
     body { margin: 0; }
     #cb { position: relative; z-index: 0; margin: 50px; width: 300px; height: 300px; }

@@ -137,6 +137,9 @@ pub struct Node {
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
     pub sc_contribution_cache: RefCell<ThinVec<HoistedPaintChild>>,
+    /// Containing blocks above this node whose out-of-flow boxes paint
+    /// inside it. Only occupied along paths crossing a stacking boundary.
+    pub(crate) escaped_paint_cbs: ThinVec<NodeId>,
 
     // Flags
     pub flags: NodeFlags,
@@ -491,6 +494,7 @@ impl Node {
             paint_children: RefCell::new(None),
             stacking_context: None,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
+            escaped_paint_cbs: ThinVec::new(),
 
             flags: NodeFlags::empty(),
             out_of_flow: AtomicBool::new(false),
@@ -1592,6 +1596,17 @@ impl Node {
         scale: f64,
         scrollbar: &mut Option<crate::node::ScrollbarRef>,
     ) -> Option<HitResult> {
+        self.hit_with_clips(x, y, scale, scrollbar, &mut Vec::new())
+    }
+
+    fn hit_with_clips(
+        &self,
+        x: f32,
+        y: f32,
+        scale: f64,
+        scrollbar: &mut Option<crate::node::ScrollbarRef>,
+        missed: &mut Vec<NodeId>,
+    ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
 
@@ -1669,7 +1684,8 @@ impl Node {
                 // Both the point (after the scroll adjustment above) and the
                 // bbox are in this node's unscrolled content coordinates.
                 let bbox = sc.hoisted_content_bbox(self.tree(), self.id, scale);
-                x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
+                sc.has_escaped_child
+                    || (x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom)
             }
             None => false,
         };
@@ -1683,13 +1699,25 @@ impl Node {
             && y >= (overflow.y0 / scale) as f32
             && y <= (overflow.y1 / scale) as f32;
 
-        if !matches_self && !matches_content && !matches_hoisted_content && !matches_overflow {
+        if !matches_self
+            && !matches_content
+            && !matches_hoisted_content
+            && !matches_overflow
+            && !self.has_escaped_paint()
+        {
             return None;
         }
 
+        // An escaped descendant can pass through an overflow clip that
+        // excludes this node. Never let a clipped sibling mask a valid hit.
+        let visible = missed.iter().all(|&id| self.escapes_overflow_of(id));
+        if !visible && !self.has_escaped_paint() {
+            return None;
+        }
         // Descendants overwrite, so the innermost scroll container's thumb
         // wins. Thumb coords are border-box relative (unscrolled).
-        if matches_self
+        if visible
+            && matches_self
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
                 (y - self.scroll_offset().y as f32) as f64,
@@ -1713,26 +1741,53 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
-        // Positive z_index hoisted children
-        if matches_hoisted_content {
-            if let Some(hoisted) = &self.stacking_context {
-                for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
-                    let Some(child) = self.tree().get(hoisted_child.node_id) else {
-                        continue;
-                    };
-                    if hoisted_child.overflow_clips(self.tree(), self.id).any(
-                        |(node, origin, empty)| {
-                            empty || node.overflow_clips_point(x - origin.x, y - origin.y)
-                        },
-                    ) {
-                        continue;
-                    }
-                    let pos = hoisted_child.position(self.tree(), self.id);
-                    let x = x - pos.x;
-                    let y = y - pos.y;
-                    if let Some(hit) = child.hit_inner(x, y, scale, scrollbar) {
-                        return Some(hit);
-                    }
+        let clips_point = self.overflow_clips_point(
+            x - self.scroll_offset().x as f32,
+            y - self.scroll_offset().y as f32,
+        );
+        let outside_clip = clips_point && !self.is_root_element();
+        let hit_self = || {
+            (matches_self && !pointer_events_none).then_some(HitResult {
+                node_id: self.id,
+                x: x - content_box_offset.x,
+                y: y - content_box_offset.y,
+                is_text: false,
+            })
+        };
+        if outside_clip && !self.has_escaped_paint() {
+            // No descent allowed; only the border box itself may be hit.
+            return hit_self();
+        }
+        if outside_clip {
+            missed.push(self.id);
+        }
+        let hit_hoisted = |entry: &crate::HoistedPaintChild,
+                           scrollbar: &mut Option<crate::node::ScrollbarRef>,
+                           missed: &mut Vec<NodeId>| {
+            let child = self.tree().get(entry.node_id)?;
+            let mark = missed.len();
+            for (node, origin, empty) in entry.overflow_clips(self.tree(), self.id) {
+                if empty {
+                    missed.truncate(mark);
+                    return None;
+                }
+                if node.overflow_clips_point(x - origin.x, y - origin.y) {
+                    missed.push(node.id);
+                }
+            }
+            let pos = entry.position(self.tree(), self.id);
+            let result = child.hit_with_clips(x - pos.x, y - pos.y, scale, scrollbar, missed);
+            missed.truncate(mark);
+            result
+        };
+        let stacking = self
+            .stacking_context
+            .as_ref()
+            .filter(|_| matches_hoisted_content || self.has_escaped_paint());
+        if let Some(hoisted) = stacking {
+            for entry in hoisted.pos_z_hoisted_children().rev() {
+                if let Some(hit) = hit_hoisted(entry, scrollbar, missed) {
+                    return Some(hit);
                 }
             }
         }
@@ -1742,59 +1797,34 @@ impl Node {
             let Some(child) = self.tree().get(*child_id) else {
                 continue;
             };
-            let child_position = child.position();
             let mut child_x = x;
             let mut child_y = y;
-            if child_position.is_absolutely_positioned() {
-                // Fixed-position children of the root element are positioned
-                // against the viewport and do not scroll with it. (A fixed box
-                // whose containing block is a transformed ancestor scrolls with
-                // that ancestor like any other out-of-flow box.)
-                if child_position == Position::Fixed && self.is_root_element() {
-                    child_x -= self.scroll_offset().x as f32;
-                    child_y -= self.scroll_offset().y as f32;
-                    let viewport_scroll = self.tree().viewport_scroll();
-                    child_x -= viewport_scroll.x as f32;
-                    child_y -= viewport_scroll.y as f32;
-                }
+            if child.position() == Position::Fixed && self.is_root_element() {
+                let viewport_scroll = self.tree().viewport_scroll();
+                child_x -= (self.scroll_offset().x + viewport_scroll.x) as f32;
+                child_y -= (self.scroll_offset().y + viewport_scroll.y) as f32;
             } else if let Some(offset) = child.lifted_paint_offset(self.id) {
                 child_x -= offset.x;
                 child_y -= offset.y;
             }
-            if let Some(hit) = child.hit_inner(child_x, child_y, scale, scrollbar) {
+            if let Some(hit) = child.hit_with_clips(child_x, child_y, scale, scrollbar, missed) {
                 return Some(hit);
             }
         }
 
-        // Negative z_index hoisted children
-        if matches_hoisted_content {
-            if let Some(hoisted) = &self.stacking_context {
-                for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
-                    let Some(child) = self.tree().get(hoisted_child.node_id) else {
-                        continue;
-                    };
-                    if hoisted_child.overflow_clips(self.tree(), self.id).any(
-                        |(node, origin, empty)| {
-                            empty || node.overflow_clips_point(x - origin.x, y - origin.y)
-                        },
-                    ) {
-                        continue;
-                    }
-                    let pos = hoisted_child.position(self.tree(), self.id);
-                    let x = x - pos.x;
-                    let y = y - pos.y;
-                    if let Some(hit) = child.hit_inner(x, y, scale, scrollbar) {
-                        return Some(hit);
-                    }
+        if let Some(hoisted) = stacking {
+            for entry in hoisted.neg_z_hoisted_children().rev() {
+                if let Some(hit) = hit_hoisted(entry, scrollbar, missed) {
+                    return Some(hit);
                 }
             }
         }
-
-        // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = self.overflow_clips_point(
-            x - self.scroll_offset().x as f32,
-            y - self.scroll_offset().y as f32,
-        );
+        if outside_clip {
+            missed.pop();
+        }
+        if !visible {
+            return None;
+        }
 
         // Inline children
         if self.flags.is_inline_root() {
@@ -1805,17 +1835,7 @@ impl Node {
             }
         }
 
-        // Self (this node)
-        if matches_self && !pointer_events_none {
-            return Some(HitResult {
-                node_id: self.id,
-                x: x - content_box_offset.x,
-                y: y - content_box_offset.y,
-                is_text: false,
-            });
-        }
-
-        None
+        hit_self()
     }
 
     /// Hit only this inline layout's glyphs, in content-box coordinates.

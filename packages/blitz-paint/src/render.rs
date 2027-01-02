@@ -145,6 +145,15 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
 }
 
+// If an overflow box paints a descendant positioned *outside* it, it
+// cannot clip the group as a whole. Carry its stationary clip down to
+// each affected branch instead, never splitting the ancestor opacity.
+struct DeferredOverflow {
+    owner: NodeId,
+    transform: Affine,
+    shape: anyrender::NonUniformRoundedRect,
+}
+
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// Create a new BlitzDomPainter for the given document
     #[allow(clippy::too_many_arguments)]
@@ -276,7 +285,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 })
         };
 
-        self.render_element(scene, root_id, root_transform, viewport_clip_rect);
+        self.render_element(
+            scene,
+            root_id,
+            root_transform,
+            viewport_clip_rect,
+            &mut Vec::new(),
+        );
 
         // Render debug overlay
         if self.dom.devtools().highlight_hover {
@@ -476,12 +491,48 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ///
     /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
     /// to traverse back to the parent for its styles, or needing to pass down styles
+    fn push_deferred(
+        &self,
+        scene: &mut impl PaintScene,
+        node: &Node,
+        clips: &[DeferredOverflow],
+    ) -> Option<usize> {
+        let mut count = 0;
+        for clip in clips {
+            if node.escapes_overflow_of(clip.owner) {
+                continue;
+            }
+            if !self.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                BlendMode::default(),
+                1.0,
+                clip.transform,
+                &clip.shape,
+                None,
+                None,
+            ) {
+                self.pop_deferred(scene, count);
+                return None;
+            }
+            count += 1;
+        }
+        Some(count)
+    }
+
+    fn pop_deferred(&self, scene: &mut impl PaintScene, count: usize) {
+        for _ in 0..count {
+            self.layer_manager.maybe_pop_layer(scene, true);
+        }
+    }
+
     fn render_element(
         &self,
         scene: &mut impl PaintScene,
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        deferred: &mut Vec<DeferredOverflow>,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
@@ -557,6 +608,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
         // also culls elements scrolled out of view inside a clipping/scrolling container.
         if !self.paint_options.disable_culling
+            && !node.has_escaped_paint()
             && (screen_bbox.x1 < clip_rect.x0
                 || screen_bbox.x0 > clip_rect.x1
                 || screen_bbox.y1 < clip_rect.y0
@@ -587,6 +639,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let overflow_area =
             node.scrollable_overflow().width() * node.scrollable_overflow().height();
         if !self.paint_options.disable_culling
+            && !node.has_escaped_paint()
             && should_clip
             && clip_area < 0.01
             && overflow_area < 0.01
@@ -664,9 +717,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let paints_own_box = !node.is_inline_with_only_block_children();
 
-        cx.draw_outline(scene);
-        if paints_own_box {
-            cx.draw_outset_box_shadow(scene);
+        if let Some(count) = self.push_deferred(scene, node, deferred) {
+            cx.draw_outline(scene);
+            if paints_own_box {
+                cx.draw_outset_box_shadow(scene);
+            }
+            self.pop_deferred(scene, count);
         }
 
         // clip-path clip ayer
@@ -706,6 +762,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     .unwrap_or(Rect::ZERO);
 
                 let mut effect_layer_clip = border_box;
+                if node.has_escaped_paint() && has_opacity {
+                    // An effect group does not itself clip out-of-flow
+                    // descendants to its border box.
+                    let viewport = Rect::new(
+                        self.initial_x,
+                        self.initial_y,
+                        self.initial_x + self.width as f64,
+                        self.initial_y + self.height as f64,
+                    );
+                    let expanded = cx.transform.inverse().transform_rect_bbox(viewport);
+                    if expanded.is_finite() {
+                        effect_layer_clip = effect_layer_clip.union(expanded);
+                    }
+                }
                 effect_layer_clip.x0 += filter_expansion_area.x0;
                 effect_layer_clip.y0 += filter_expansion_area.y0;
                 effect_layer_clip.x1 += filter_expansion_area.x1;
@@ -723,6 +793,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     filter,
                     backdrop_filter,
                     |scene| {
+                        let Some(count) = self.push_deferred(scene, node, deferred) else {
+                            return;
+                        };
                         if paints_own_box {
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
@@ -773,9 +846,29 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_text_input_text(scene, content_position);
                                 cx.draw_inline_layout(scene, content_position);
                                 cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
+                                if !node.has_escaped_paint() {
+                                    cx.draw_children(
+                                        scene,
+                                        cx.transform,
+                                        child_clip_rect,
+                                        deferred,
+                                    );
+                                }
                             },
                         );
+                        self.pop_deferred(scene, count);
+                        if node.has_escaped_paint() {
+                            let start = deferred.len();
+                            if should_clip {
+                                deferred.push(DeferredOverflow {
+                                    owner: node.id,
+                                    shape: *clip,
+                                    transform: unscrolled_transform,
+                                });
+                            }
+                            cx.draw_children(scene, cx.transform, clip_rect, deferred);
+                            deferred.truncate(start);
+                        }
 
                         // Overlay scrollbars, drawn unscrolled above the
                         // clipped content.
@@ -805,12 +898,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        deferred: &mut Vec<DeferredOverflow>,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
         match &node.data {
             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                self.render_element(scene, node_id, parent_style_transform, clip_rect)
+                if deferred.is_empty() || node.has_escaped_paint() {
+                    self.render_element(scene, node_id, parent_style_transform, clip_rect, deferred)
+                } else if let Some(count) = self.push_deferred(scene, node, deferred) {
+                    self.render_element(
+                        scene,
+                        node_id,
+                        parent_style_transform,
+                        clip_rect,
+                        &mut Vec::new(),
+                    );
+                    self.pop_deferred(scene, count);
+                }
             }
             NodeData::Text(TextNodeData { .. }) => {
                 // Text nodes should never be rendered directly
@@ -1377,14 +1482,19 @@ impl ElementCx<'_, '_> {
         scene: &mut impl PaintScene,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        deferred: &mut Vec<DeferredOverflow>,
     ) {
-        let draw_hoisted = |scene: &mut _, hoisted_child: &blitz_dom::HoistedPaintChild| {
+        let draw_hoisted = |scene: &mut _,
+                            hoisted_child: &blitz_dom::HoistedPaintChild,
+                            deferred: &mut Vec<DeferredOverflow>| {
             let position = hoisted_child.position(self.node.tree(), self.node.id);
             let pos = kurbo::Vec2 {
                 x: position.x as f64 * self.scale,
                 y: position.y as f64 * self.scale,
             };
             let mut layers = 0;
+            let start = deferred.len();
+            let escape = self.node.tree()[hoisted_child.node_id].has_escaped_paint();
             for (node, offset, empty) in
                 hoisted_child.overflow_clips(self.node.tree(), self.node.id)
             {
@@ -1397,6 +1507,14 @@ impl ElementCx<'_, '_> {
                     overflow_clip_shape(&frame, axes)
                 };
                 let origin = (offset.x as f64 * self.scale, offset.y as f64 * self.scale);
+                if escape && !empty {
+                    deferred.push(DeferredOverflow {
+                        owner: node.id,
+                        shape: clip,
+                        transform: parent_style_transform.pre_translate(origin.into()),
+                    });
+                    continue;
+                }
                 if !self.layer_manager.maybe_push_layer(
                     scene,
                     true,
@@ -1410,6 +1528,7 @@ impl ElementCx<'_, '_> {
                     for _ in 0..layers {
                         self.layer_manager.maybe_pop_layer(scene, true);
                     }
+                    deferred.truncate(start);
                     return;
                 }
                 layers += 1;
@@ -1419,7 +1538,9 @@ impl ElementCx<'_, '_> {
                 hoisted_child.node_id,
                 parent_style_transform.pre_translate(pos),
                 clip_rect,
+                deferred,
             );
+            deferred.truncate(start);
             for _ in 0..layers {
                 self.layer_manager.maybe_pop_layer(scene, true);
             }
@@ -1428,7 +1549,7 @@ impl ElementCx<'_, '_> {
         // Negative z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                draw_hoisted(scene, hoisted_child);
+                draw_hoisted(scene, hoisted_child, deferred);
             }
         }
 
@@ -1464,14 +1585,14 @@ impl ElementCx<'_, '_> {
                 } else {
                     parent_style_transform
                 };
-                self.render_node(scene, *child_id, child_transform, clip_rect);
+                self.render_node(scene, *child_id, child_transform, clip_rect, deferred);
             }
         }
 
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                draw_hoisted(scene, hoisted_child);
+                draw_hoisted(scene, hoisted_child, deferred);
             }
         }
     }
