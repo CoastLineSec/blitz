@@ -1385,7 +1385,8 @@ impl ElementCx<'_, '_> {
                 y: position.y as f64 * self.scale,
             };
             let mut layers = 0;
-            for (node, offset, empty) in hoisted_child.legacy_clips(self.node.tree(), self.node.id)
+            for (node, offset, empty) in
+                hoisted_child.overflow_clips(self.node.tree(), self.node.id)
             {
                 let clip = if empty {
                     Rect::ZERO.into()

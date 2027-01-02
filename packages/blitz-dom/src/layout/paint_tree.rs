@@ -79,23 +79,20 @@ pub struct HoistedPaintChild {
 }
 
 impl HoistedPaintChild {
-    /// Overflow clips bypassed by legacy hidden-filter hoisting. Visit only
+    /// Overflow clips bypassed by paint-order hoisting. Visit only
     /// containing blocks (the same chain as position) in root coordinates.
     /// An empty clip enforces a zero-opacity filter. Sample the current
     /// value: changing filter parameters need not rebuild stacking topology.
-    pub fn legacy_clips<'a>(
+    pub fn overflow_clips<'a>(
         &self,
         tree: &'a NodeTree,
         root: NodeId,
     ) -> impl Iterator<Item = (&'a Node, Point<f32>, bool)> {
         use style::computed_values::filter::single_value::T as Filter;
         use style::values::computed::Overflow;
-        let mut next = None;
-        let mut origin = Point::ZERO;
-        if self.crossed_hidden_filter() {
-            next = tree[self.node_id].containing_block();
-            origin = self.position(tree, root);
-        }
+        let mut next = tree[self.node_id].containing_block();
+        let mut origin = self.position(tree, root);
+        let check_filter = self.crossed_hidden_filter();
         std::iter::from_fn(move || {
             while let Some(id) = next {
                 if id == root {
@@ -114,12 +111,13 @@ impl HoistedPaintChild {
                 let Some(style) = node.primary_styles() else {
                     continue;
                 };
-                let empty = style
-                    .get_effects()
-                    .filter
-                    .0
-                    .iter()
-                    .any(|f| matches!(f, Filter::Opacity(amount) if amount.0 == 0.0));
+                let empty = check_filter
+                    && style
+                        .get_effects()
+                        .filter
+                        .0
+                        .iter()
+                        .any(|f| matches!(f, Filter::Opacity(amount) if amount.0 == 0.0));
                 if empty
                     || style.clone_overflow_x() != Overflow::Visible
                     || style.clone_overflow_y() != Overflow::Visible

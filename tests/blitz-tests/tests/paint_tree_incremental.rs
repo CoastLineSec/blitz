@@ -256,6 +256,7 @@ fn scroll_moves_hoisted_box_without_resolve() {
 
         // B is at y=100 inside a 50px scroller: not visible.
         assert_ne!(hit(&doc, 50.0, 20.0), b);
+        assert!(doc.hit(50.0, 110.0).is_none(), "outside the scrollport");
         assert_eq!(hoisted_entry(&doc, root, b), Some((1, (0.0, 100.0))));
 
         let generation = doc.tree().geometry_generation();
@@ -266,6 +267,21 @@ fn scroll_moves_hoisted_box_without_resolve() {
         // No resolve: B now spans y=10..30 in the viewport.
         assert_eq!(hit(&doc, 50.0, 20.0), b, "incremental={incremental}");
         assert_eq!(hoisted_entry(&doc, root, b), Some((1, (0.0, 10.0))));
+        let entries = &doc
+            .get_node(root)
+            .unwrap()
+            .stacking_context
+            .as_ref()
+            .unwrap()
+            .children;
+        let clips: Vec<_> = entries
+            .iter()
+            .find(|e| e.node_id == b)
+            .unwrap()
+            .overflow_clips(doc.tree(), root)
+            .map(|(n, p, empty)| (n.id, p.x, p.y, empty))
+            .collect();
+        assert_eq!(clips, [(s, 0.0, 0.0, false)], "stationary viewport");
 
         doc.resolve_at_time_origin();
         assert_eq!(hit(&doc, 50.0, 20.0), b);

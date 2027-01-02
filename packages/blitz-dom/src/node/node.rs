@@ -1526,7 +1526,7 @@ impl Node {
             // painter still skips hidden boxes before visiting their paint lists.
             // Preserve a nested, explicitly visible filter's raised children too:
             // otherwise they disappear into its hidden ancestor's skipped list.
-            // Intervening overflow is reapplied by HoistedPaintChild::legacy_clips.
+            // Intervening overflow is reapplied by HoistedPaintChild::overflow_clips.
             // Remove when hidden ancestors support visible children inside their
             // filter group and consumers have migrated to that paint contract.
             let box_style = style.get_box();
@@ -1720,7 +1720,7 @@ impl Node {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
-                    if hoisted_child.legacy_clips(self.tree(), self.id).any(
+                    if hoisted_child.overflow_clips(self.tree(), self.id).any(
                         |(node, origin, empty)| {
                             empty || node.overflow_clips_point(x - origin.x, y - origin.y)
                         },
@@ -1773,7 +1773,7 @@ impl Node {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
-                    if hoisted_child.legacy_clips(self.tree(), self.id).any(
+                    if hoisted_child.overflow_clips(self.tree(), self.id).any(
                         |(node, origin, empty)| {
                             empty || node.overflow_clips_point(x - origin.x, y - origin.y)
                         },
