@@ -1,7 +1,6 @@
 mod background;
 mod border;
 mod box_shadow;
-mod clip_path;
 mod form_controls;
 mod mask;
 
@@ -672,7 +671,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
 
         // Compute clip-path (if any) and wrap all rendering in a clip layer
-        let clip_path_shape = cx.clip_path_shape();
+        let clip_path_shape = node.clip_path();
         let has_clip_path = clip_path_shape.is_some();
         let default_clip = cx.frame.border_box_path();
         let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
@@ -680,7 +679,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
         // the element's rendering (including outlines and shadows), so it is the outermost layer.
-        let css_clip_rect = cx.css_clip_rect();
+        let css_clip_rect = node
+            .css_clip_rect()
+            .map(|rect| rect.scale_from_origin(self.scale));
         if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
             return;
         }

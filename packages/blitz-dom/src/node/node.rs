@@ -1626,24 +1626,26 @@ impl Node {
             .primary_styles()
             .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
 
-        let mut x = x - self.final_layout().location.x + self.scroll_offset().x as f32;
-        let mut y = y - self.final_layout().location.y + self.scroll_offset().y as f32;
+        // Invert the stationary border box first. Scrolling is a translation
+        // *inside* the CSS transform, not a translation in its parent's axes.
+        let mut local = kurbo::Point::new(
+            f64::from(x - self.final_layout().location.x),
+            f64::from(y - self.final_layout().location.y),
+        );
 
         if let Some(t) = self.transform().as_deref() {
-            let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
-            // A non-invertible transform hides the entire subtree from hit testing.
-            if !p.is_finite() {
-                return None;
-            }
-            x = (p.x / scale) as f32;
-            y = (p.y / scale) as f32;
+            let p = t.inverse() * kurbo::Point::new(local.x * scale, local.y * scale);
+            local = kurbo::Point::new(p.x / scale, p.y / scale);
         }
+        if !local.is_finite() {
+            return None;
+        }
+        let x = local.x as f32 + self.scroll_offset().x as f32;
+        let y = local.y as f32 + self.scroll_offset().y as f32;
 
         let size = self.final_layout().size;
-        let matches_self = !(x < self.scroll_offset().x as f32
-            || x > size.width + self.scroll_offset().x as f32
-            || y < self.scroll_offset().y as f32
-            || y > size.height + self.scroll_offset().y as f32);
+        let matches_self = (0.0..=f64::from(size.width)).contains(&local.x)
+            && (0.0..=f64::from(size.height)).contains(&local.y);
 
         let layout = self.final_layout();
         let overflow_rect = layout.scrollable_overflow_rect;
@@ -1714,14 +1716,21 @@ impl Node {
         if !visible && !self.has_escaped_paint() {
             return None;
         }
+        // Unlike overflow, geometric clips apply to the box and the complete
+        // paint subtree. Reject here so the caller can try lower siblings.
+        use kurbo::Shape as _;
+        if self
+            .css_clip_rect()
+            .is_some_and(|rect| !rect.contains(local))
+            || self.clip_path().is_some_and(|path| !path.contains(local))
+        {
+            return None;
+        }
         // Descendants overwrite, so the innermost scroll container's thumb
         // wins. Thumb coords are border-box relative (unscrolled).
         if visible
             && matches_self
-            && let Some(sb) = self.scrollbar_at_local(
-                (x - self.scroll_offset().x as f32) as f64,
-                (y - self.scroll_offset().y as f32) as f64,
-            )
+            && let Some(sb) = self.scrollbar_at_local(local.x, local.y)
         {
             *scrollbar = Some(sb);
         }
@@ -1741,13 +1750,15 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
-        let clips_point = self.overflow_clips_point(
-            x - self.scroll_offset().x as f32,
-            y - self.scroll_offset().y as f32,
-        );
+        let clips_point = self.overflow_clips_point(local.x as f32, local.y as f32);
         let outside_clip = clips_point && !self.is_root_element();
         let hit_self = || {
-            (matches_self && !pointer_events_none).then_some(HitResult {
+            // The rounded overflow cut can leave a real border to hit. Do
+            // not change border-box targeting on ordinary unclipped boxes.
+            (matches_self
+                && !pointer_events_none
+                && (!outside_clip || self.inside_rounded_box(local, false)))
+            .then_some(HitResult {
                 node_id: self.id,
                 x: x - content_box_offset.x,
                 y: y - content_box_offset.y,
@@ -1948,10 +1959,13 @@ impl Node {
         let layout = self.final_layout();
         let size = layout.size;
         self.primary_styles().is_some_and(|style| {
-            (style.clone_overflow_x() != Overflow::Visible
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
+            let clip_x = style.clone_overflow_x() != Overflow::Visible;
+            let clip_y = style.clone_overflow_y() != Overflow::Visible;
+            if clip_x && clip_y {
+                return !self.inside_rounded_box(kurbo::Point::new(x.into(), y.into()), true);
+            }
+            (clip_x && (x < layout.border.left || x > size.width - layout.border.right))
+                || (clip_y && (y < layout.border.top || y > size.height - layout.border.bottom))
         })
     }
 

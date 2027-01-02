@@ -1,4 +1,6 @@
-use super::ElementCx;
+//! Shared CSS geometry for painting and hit testing. In particular, a mask is
+//! not a geometric clip: transparent mask samples still receive CSS events.
+use super::Node;
 use anyrender::{NonUniformRoundedRect, NonUniformRoundedRectRadii};
 use kurbo::{BezPath, Circle, Ellipse, Point, Rect, Shape, SvgArc, Vec2};
 use style::values::computed::basic_shape::{BasicShape, ClipPath};
@@ -12,42 +14,106 @@ use style::values::generics::basic_shape::{
 };
 use style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
 
-impl ElementCx<'_, '_> {
-    /// Compute the rectangle (in scaled pixels, relative to the border box origin) described by
+impl Node {
+    /// Border or padding box and its clockwise corner radii in local CSS pixels.
+    /// Use the same common overlap factor as CssBox, *then* inset by the border.
+    pub fn rounded_box(&self, padding: bool) -> Option<(Rect, [Vec2; 4])> {
+        let style = self.primary_styles()?;
+        let layout = self.final_layout();
+        let w = f64::from(layout.size.width);
+        let h = f64::from(layout.size.height);
+        let border = style.get_border();
+        let [tl, tr, br, bl] = [
+            &border.border_top_left_radius,
+            &border.border_top_right_radius,
+            &border.border_bottom_right_radius,
+            &border.border_bottom_left_radius,
+        ]
+        .map(|r| Vec2::new(resolve_lp(&r.0.width.0, w), resolve_lp(&r.0.height.0, h)));
+        let factor = (w / (tl.x + tr.x))
+            .min(w / (bl.x + br.x))
+            .min(h / (tl.y + bl.y))
+            .min(h / (tr.y + br.y))
+            .min(1.0);
+        let b = if padding {
+            layout.border.map(f64::from)
+        } else {
+            Default::default()
+        };
+        let corner = |r: Vec2, x: f64, y: f64| {
+            Vec2::new((r.x * factor - x).max(0.0), (r.y * factor - y).max(0.0))
+        };
+        Some((
+            Rect::new(b.left, b.top, w - b.right, h - b.bottom),
+            [
+                corner(tl, b.left, b.top),
+                corner(tr, b.right, b.top),
+                corner(br, b.right, b.bottom),
+                corner(bl, b.left, b.bottom),
+            ],
+        ))
+    }
+
+    /// Test the curved boundary without tessellation. As for rectangular hits,
+    /// include the boundary itself. Unstyled nodes retain their ordinary hit.
+    pub fn inside_rounded_box(&self, p: Point, padding: bool) -> bool {
+        let Some((r, [tl, tr, br, bl])) = self.rounded_box(padding) else {
+            return true;
+        };
+        let (left, top, right, bottom) = (p.x - r.x0, p.y - r.y0, r.x1 - p.x, r.y1 - p.y);
+        if left < 0.0 || right < 0.0 || top < 0.0 || bottom < 0.0 {
+            return false;
+        }
+        [
+            (tl, left, top),
+            (tr, right, top),
+            (br, right, bottom),
+            (bl, left, bottom),
+        ]
+        .into_iter()
+        .all(|(radius, x, y)| {
+            x >= radius.x
+                || y >= radius.y
+                || ((x - radius.x) / radius.x).powi(2) + ((y - radius.y) / radius.y).powi(2) <= 1.0
+        })
+    }
+
+    /// Compute the rectangle (in CSS pixels, relative to the border box origin) described by
     /// the CSS 2 `clip` property, if it applies. `clip` only applies to absolutely positioned
     /// elements; `auto` components resolve to the corresponding border box edge.
-    pub(super) fn css_clip_rect(&self) -> Option<Rect> {
+    pub fn css_clip_rect(&self) -> Option<Rect> {
         use style::computed_values::position::T as Position;
         use style::values::computed::LengthOrAuto;
         use style::values::generics::ClipRectOrAuto;
 
+        let style = self.primary_styles()?;
         if !matches!(
-            self.style.get_box().position,
+            style.get_box().position,
             Position::Absolute | Position::Fixed
         ) {
             return None;
         }
-        let ClipRectOrAuto::Rect(rect) = &self.style.get_effects().clip else {
+        let ClipRectOrAuto::Rect(rect) = &style.get_effects().clip else {
             return None;
         };
 
-        let border_box = self.frame.border_box;
+        let size = self.final_layout().size;
         let resolve = |component: &LengthOrAuto, auto: f64| match component {
             LengthOrAuto::Auto => auto,
-            LengthOrAuto::LengthPercentage(length) => length.px() as f64 * self.scale,
+            LengthOrAuto::LengthPercentage(length) => length.px() as f64,
         };
         let x0 = resolve(&rect.left, 0.0);
         let y0 = resolve(&rect.top, 0.0);
-        let x1 = resolve(&rect.right, border_box.width());
-        let y1 = resolve(&rect.bottom, border_box.height());
+        let x1 = resolve(&rect.right, f64::from(size.width));
+        let y1 = resolve(&rect.bottom, f64::from(size.height));
 
         Some(Rect::new(x0, y0, x1.max(x0), y1.max(y0)))
     }
 
-    /// Compute the clip-path BezPath (if any) for this element.
+    /// Compute the clip-path in CSS pixels relative to the border box.
     /// Returns `None` if clip-path is `none` or unsupported.
-    pub(super) fn clip_path_shape(&self) -> Option<BezPath> {
-        match self.style.get_clip_path() {
+    pub fn clip_path(&self) -> Option<BezPath> {
+        match self.primary_styles()?.get_clip_path() {
             ClipPath::None => None,
             ClipPath::Url(_) => {
                 // URL references (e.g. `clip-path: url(#myClip)`) are not yet supported
@@ -64,48 +130,33 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    /// Resolve a ShapeGeometryBox to a concrete rectangle (x, y, width, height) in scaled pixels
-    ///
-    /// For SVG elements without associated CSS layout box, the used value for content-box and padding-box is fill-box and for border-box and margin-box is stroke-box.
-    /// For elements with associated CSS layout box, the used value for fill-box is content-box and for stroke-box and view-box is border-box.
+    // Style and layout use logical units here. All shapes have the top-left of
+    // the border box as their origin, independent of device scale and scroll.
     fn resolve_geometry_box(&self, geometry_box: &ShapeGeometryBox) -> ReferenceBox {
+        let layout = self.final_layout();
+        let mut w = f64::from(layout.size.width);
+        let mut h = f64::from(layout.size.height);
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut inset = |edges: taffy::Rect<f32>| {
+            x += f64::from(edges.left);
+            y += f64::from(edges.top);
+            w -= f64::from(edges.left) + f64::from(edges.right);
+            h -= f64::from(edges.top) + f64::from(edges.bottom);
+        };
         match geometry_box {
-            ShapeGeometryBox::ElementDependent
-            | ShapeGeometryBox::StrokeBox
-            | ShapeGeometryBox::ViewBox
-            | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox) => ReferenceBox {
-                x: 0.0,
-                y: 0.0,
-                width: self.frame.border_box.width() / self.scale,
-                height: self.frame.border_box.height() / self.scale,
-            },
-            ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => {
-                let padding_box = self.frame.padding_box();
-                ReferenceBox {
-                    x: self.frame.border_width.x0 / self.scale,
-                    y: self.frame.border_width.y0 / self.scale,
-                    width: padding_box.width() / self.scale,
-                    height: padding_box.height() / self.scale,
-                }
-            }
+            ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => inset(layout.border),
             ShapeGeometryBox::FillBox | ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => {
-                let content_box = self.frame.content_box();
-                ReferenceBox {
-                    x: (self.frame.border_width.x0 + self.frame.padding_width.x0) / self.scale,
-                    y: (self.frame.border_width.y0 + self.frame.padding_width.y0) / self.scale,
-                    width: content_box.width() / self.scale,
-                    height: content_box.height() / self.scale,
-                }
+                inset(layout.border);
+                inset(layout.padding);
             }
-            ShapeGeometryBox::ShapeBox(ShapeBox::MarginBox) => {
-                // Margin box is not tracked in CssBox, fall back to border box
-                ReferenceBox {
-                    x: 0.0,
-                    y: 0.0,
-                    width: self.frame.border_box.width() / self.scale,
-                    height: self.frame.border_box.height() / self.scale,
-                }
-            }
+            // As in paint, margin-box falls back to border-box.
+            _ => {}
+        }
+        ReferenceBox {
+            x,
+            y,
+            width: w,
+            height: h,
         }
     }
 
@@ -203,7 +254,7 @@ impl ElementCx<'_, '_> {
     }
 }
 
-/// A resolved reference box in scaled pixel coordinates
+/// A resolved reference box in CSS pixels
 #[derive(Clone, Copy)]
 struct ReferenceBox {
     x: f64,
@@ -223,7 +274,7 @@ impl From<ReferenceBox> for kurbo::Rect {
     }
 }
 
-/// Resolve a LengthPercentage value against a basis length (already scaled)
+/// Resolve a LengthPercentage value against a basis length in CSS pixels
 fn resolve_lp(lp: &LengthPercentage, basis: f64) -> f64 {
     let basis_css = CSSPixelLength::new(basis as f32);
     lp.resolve(basis_css).px() as f64
